@@ -44,7 +44,7 @@ run_codex() {  # run_codex <attempt> <extra prompt text>
     printf '## Follow-up (attempt %s)\n%s\n\nKeep the token-economy rules: targeted tests only, capped output. End with the final report format.\n' "$attempt" "$extra" \
       | CX_KEEP_SESSION=1 CX_RESUME_ID=$sid cx_codex_exec "$WT" workspace-write "$RUN/report.md" "$log"
     code=$?
-    if [ $code -ne 0 ] && [ ! -s "$RUN/report.md" ]; then
+    if [ $code -ne 0 ] && [ ! -s "$RUN/report.md" ] && ! cx_is_quota "$(cx_codex_failure "$log" "$code" "$RUN/report.md")"; then
       cx_warn "resume failed (exit $code) — starting a fresh session"; sid=""
     fi
   fi
@@ -59,6 +59,10 @@ run_codex() {  # run_codex <attempt> <extra prompt text>
   cx_ledger "$RUN" "implement-$attempt" "$log"
   cx_info "codex exit $code · $(cx_tokens "$log")"
   [ -s "$log.err" ] && grep -viE 'rmcp|unrecognized configuration|is ignored' "$log.err" | tail -5 >&2 || true
+  local q; q=$(cx_quota_left || true); [ -n "$q" ] && cx_info "Codex quota: ${q#* }"
+  STOP_REASON=$(cx_codex_failure "$log" "$code" "$RUN/report.md")
+  STOP_LOG=$log
+  if [ -n "$STOP_REASON" ]; then cx_wip_commit "$STOP_REASON"; return $code; fi
   # Commit on the worker's behalf (title = first "# " heading of the plan).
   if [ -n "$(git -C "$WT" status --porcelain)" ]; then
     local title
@@ -83,29 +87,50 @@ run_qa() {
   return $rc
 }
 
+# Codex stopped without finishing (quota/rate limit, timeout, crash) → keep the work, run QA without AI review
+# so the handoff shows the real state, then hand over to the orchestrator (exit 75).
+handoff_if_stopped() {
+  [ -n "$STOP_REASON" ] || return 0
+  CX_AI_REVIEW=0 run_qa || true
+  cx_handoff "$STOP_REASON" "$STOP_LOG"
+}
+preflight() {
+  if cx_quota_low; then
+    STOP_REASON="quota below CX_MIN_QUOTA=$CX_MIN_QUOTA% ($(cx_quota_left)) — Codex not started"; STOP_LOG=""
+    handoff_if_stopped
+  fi
+}
+
+rm -f "$RUN/handoff.md"
+STOP_REASON=""; STOP_LOG=""
 PREV=$(grep -c '	implement-' "$RUN/tokens.tsv" 2>/dev/null || true)
 ATTEMPT=$(( ${PREV:-0} + 1 ))   # follow-ups on the same task keep counting
 TRIES=0
 CODE=0
+preflight
 run_codex "$ATTEMPT" "${CX_FOLLOWUP:-}" || CODE=$?
+handoff_if_stopped
 QA=0; run_qa || QA=$?
 V=$(cx_verdict "$NAME")
 while [ "$V" = FAIL ] && [ "$TRIES" -lt "$CX_RETRY" ]; do
   if cx_over_budget "$NAME"; then cx_warn "task budget CX_TASK_BUDGET=$CX_TASK_BUDGET exceeded ($(cx_task_tokens "$NAME")) — no more retries"; break; fi
+  preflight
   ATTEMPT=$((ATTEMPT + 1)); TRIES=$((TRIES + 1))
   cx_info "QA FAIL → Codex retry $TRIES/$CX_RETRY"
   run_codex "$ATTEMPT" "Automated QA FAILED. Fix every blocking item below at the root cause (never loosen/skip tests or silence linters), re-run the checks, update your report.
 
 $(head -c 12000 "$RUN/qa.md")" || CODE=$?
+  handoff_if_stopped
   QA=0; run_qa || QA=$?
   V=$(cx_verdict "$NAME")
 done
-if [ "$V" = WARN ] && [ "$CX_RETRY_ON_WARN" = 1 ] && ! cx_over_budget "$NAME"; then
+if [ "$V" = WARN ] && [ "$CX_RETRY_ON_WARN" = 1 ] && ! cx_over_budget "$NAME" && ! cx_quota_low; then
   ATTEMPT=$((ATTEMPT + 1))
   cx_info "QA WARN → Codex reviews each warning"
   run_codex "$ATTEMPT" "Automated QA returned WARN. Go through every warning and AI-review remark: fix real problems; for false alarms explain why under 'Open questions / risks'.
 
 $(head -c 12000 "$RUN/qa.md")" || CODE=$?
+  handoff_if_stopped
   QA=0; run_qa || QA=$?
   V=$(cx_verdict "$NAME")
 fi

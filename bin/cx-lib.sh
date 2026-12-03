@@ -4,7 +4,7 @@
 set -euo pipefail
 
 CX_BIN_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-CX_VERSION=0.2.0
+CX_VERSION=0.3.0
 
 cx_die()  { echo "cx: $*" >&2; exit 2; }
 cx_warn() { echo "cx: warning: $*" >&2; }
@@ -82,6 +82,10 @@ CX_CONFIG=${CX_CONFIG:-$CX_HOME/config.sh}
 : "${CX_HEALTH_WAIT:=180}"
 : "${CX_VERIFY_URL:=}"
 : "${CX_VERIFY_HINT:=}"
+: "${CX_ALWAYS_ALLOWED:=}"          # globs allowed in every task on top of the plan (changelog, plan notes…)
+: "${CX_REVIEW_CMD:=}"              # non-Codex reviewer: command reading the review prompt (with diff) on stdin
+: "${CX_MIN_QUOTA:=0}"               # % of Codex quota that must be left to start a run (0 = no check)
+CX_HANDOFF_EXIT=75
 
 # Usage profile → defaults. Anything already set (config or env) wins.
 cx_apply_profile() {
@@ -96,7 +100,7 @@ cx_apply_profile() {
     claude-high) pm=$CX_MODEL_STRONG pe=medium; r=1 w=0 ai=0 ship=0 ver=0 plan=1 maxf=8  t=1800 ;;
     *) cx_die "unknown CX_USAGE_PROFILE '$CX_USAGE_PROFILE' (claude-low | balanced | claude-high)" ;;
   esac
-  : "${CX_MODEL:=$CX_MODEL_FAST}" "${CX_EFFORT:=medium}"
+  : "${CX_MODEL:=$CX_MODEL_FAST}" "${CX_EFFORT:=low}"
   : "${CX_PLAN_MODEL:=$pm}" "${CX_PLAN_EFFORT:=$pe}"
   : "${CX_REVIEW_MODEL:=$CX_MODEL_FAST}" "${CX_REVIEW_EFFORT:=low}"
   : "${CX_RETRY:=$r}" "${CX_RETRY_ON_WARN:=$w}"
@@ -225,6 +229,117 @@ cx_task_tokens_line() {
 cx_over_budget() {  # cx_over_budget <name> → 0 if the task budget is exceeded
   [ "$CX_TASK_BUDGET" -gt 0 ] 2>/dev/null || return 1
   [ "$(cx_task_tokens "$1")" -gt "$CX_TASK_BUDGET" ]
+}
+
+# ---------------------------------------------------------------------------
+# Codex quota (ChatGPT plan rate-limit windows)
+# Codex writes `rate_limits` (primary = 5 h window, secondary = weekly; used_percent, resets_at) into its session
+# files (~/.codex/sessions/**/rollout-*.jsonl) — not into `exec --json` output. Non-ephemeral runs (CX_RESUME=1)
+# keep these fresh. Prints "<left%> <detail>" or nothing when unknown.  CX_QUOTA_FILE overrides the source (tests).
+# ---------------------------------------------------------------------------
+cx_quota_left() {
+  local f=${CX_QUOTA_FILE:-}
+  if [ -z "$f" ]; then
+    local dir="${CODEX_HOME:-$HOME/.codex}/sessions"
+    [ -d "$dir" ] || return 0
+    # shellcheck disable=SC2012
+    f=$(find "$dir" -name 'rollout-*.jsonl' -mmin -10080 2>/dev/null | xargs ls -t 2>/dev/null | head -1 || true)
+  fi
+  [ -n "$f" ] && [ -f "$f" ] || return 0
+  tail -c 400000 "$f" | grep -o '"rate_limits":{.*' | tail -1 | awk -v now="$(date +%s)" '
+    function grab(s, key,   r) { if (match(s, "\"" key "\":[0-9.]+")) { r = substr(s, RSTART, RLENGTH); sub(/.*:/, "", r); return r } return "" }
+    function win(name,   s, u, t) {
+      if (!match($0, "\"" name "\":\\{[^}]*\\}")) return ""
+      s = substr($0, RSTART, RLENGTH); u = grab(s, "used_percent"); t = grab(s, "resets_at")
+      if (u == "") return ""
+      if (t != "" && t + 0 < now) return 100          # window already reset
+      return 100 - u
+    }
+    { p = win("primary"); w = win("secondary")
+      if (p == "" && w == "") exit
+      left = p; if (left == "" || (w != "" && w + 0 < left + 0)) left = w
+      printf "%d 5h-window:%s%% weekly:%s%% left\n", left, (p == "" ? "?" : p), (w == "" ? "?" : w) }'
+}
+cx_quota_low() {  # 0 (true) when CX_MIN_QUOTA is set and the known remaining quota is below it
+  [ "$CX_MIN_QUOTA" -gt 0 ] 2>/dev/null || return 1
+  local q; q=$(cx_quota_left | awk '{print $1}')
+  [ -n "$q" ] && [ "$q" -lt "$CX_MIN_QUOTA" ]
+}
+
+# Why did a Codex call stop without finishing? Prints a reason, or nothing if it finished.
+#   cx_codex_failure <jsonl-log> <exit-code> <last-message-file>
+cx_codex_failure() {
+  local log=$1 code=$2 last=$3 hit
+  hit=$( { grep -E '"type":"(error|turn\.failed)"' "$log" 2>/dev/null; cat "$log.err" 2>/dev/null; } \
+    | grep -iE "usage.?limit|hit your limit|rate.?limit(ed| exceeded| reached)|quota|too many requests|\b429\b|insufficient_quota|try again (in|at) " \
+    | grep -v '"rate_limits"' | head -1 | cut -c1-300 || true)
+  if [ -n "$hit" ]; then echo "quota: $hit"; return 0; fi
+  [ "$code" = 0 ] && return 0
+  [ -s "$last" ] && return 0
+  case "$code" in
+    124|142) echo "timeout after ${CX_TIMEOUT}s" ;;
+    *) echo "codex exited $code without a final message: $( { grep -E '"type":"(error|turn\.failed)"' "$log" 2>/dev/null; grep -v -iE 'rmcp|unrecognized configuration|is ignored' "$log.err" 2>/dev/null; } | tail -1 | cut -c1-300 )" ;;
+  esac
+}
+cx_is_quota() { case "$1" in quota*|"quota below"*) return 0 ;; *) return 1 ;; esac; }
+
+# Last agent message from a codex --json log (when -o wrote nothing).
+cx_last_message() {
+  grep '"type":"agent_message"' "$1" 2>/dev/null | tail -1 | sed -e 's/.*"text":"//' -e 's/"}.*$//' -e 's/\\n/\
+/g' -e 's/\\"/"/g' || true
+}
+
+cx_wip_commit() {  # never lose Codex work: commit the worktree as WIP
+  local msg
+  [ -d "$WT" ] && [ -n "$(git -C "$WT" status --porcelain)" ] || return 0
+  if cx_is_quota "$1"; then msg="wip($NAME): Codex hết quota"; else msg="wip($NAME): Codex stopped"; fi
+  git -C "$WT" add -A
+  git -C "$WT" commit -q -m "$msg" -m "Reason: $1. Unfinished — see .codex-worker/runs/$NAME/handoff.md"
+}
+# Commit whatever Codex left, write runs/<name>/handoff.md, exit CX_HANDOFF_EXIT (75).
+#   cx_handoff <reason> [last-jsonl-log]      (needs NAME WT RUN BRANCH set; worktree may be missing)
+cx_handoff() {
+  local reason=$1 log=${2:-} base
+  cx_wip_commit "$reason"
+  base=$(cat "$RUN/base" 2>/dev/null || true)
+  {
+    echo "# Handoff: $NAME — Claude takes over"
+    echo
+    echo "- **Reason:** $reason"
+    local ql; ql=$(cx_quota_left || true); echo "- **Codex quota:** ${ql:+${ql#* }}${ql:-unknown}"
+    echo "- **Branch / worktree:** \`$BRANCH\` · \`$WT\`"
+    echo "- **Base:** \`${base:-?}\` · base branch \`$CX_BASE_BRANCH\`"
+    echo "- **Time:** $(date '+%Y-%m-%d %H:%M %Z')"
+    echo
+    echo "## How to finish"
+    echo "1. Work in \`$WT\` (branch \`$BRANCH\`). Read the plan/brief and the WIP diff below; finish the remaining items."
+    echo "2. Commit there: \`git -C $WT add -A && git -C $WT commit -m \"cx($NAME): finish (Claude)\"\`"
+    echo "3. Same QA as Codex: \`bash .codex-worker/bin/cx qa $NAME\` (AI review is skipped automatically while Codex quota is low)."
+    echo "4. QA PASS → \`bash .codex-worker/bin/cx ship $NAME\`. Don't start new Codex runs until the quota resets."
+    echo
+    echo "## Done so far (git)"
+    echo '```'
+    if [ -n "$base" ] && [ -d "$WT" ]; then git -C "$WT" log --oneline "$base..HEAD"; echo; git -C "$WT" diff --stat "$base..HEAD"; else echo "(no worktree yet — nothing done)"; fi
+    echo '```'
+    echo
+    echo "## QA state"
+    if [ -f "$RUN/qa.md" ]; then head -1 "$RUN/qa.md"; sed -n '/^## Blocking/,/^## Passed/p' "$RUN/qa.md" | sed '$d'; else echo "(QA not run)"; fi
+    echo
+    echo "## Last Codex message"
+    if [ -s "$RUN/report.md" ]; then cat "$RUN/report.md"
+    elif [ -n "$log" ] && [ -f "$log" ]; then cx_last_message "$log"
+    else echo "(none)"; fi
+    echo
+    echo "## Remaining (from the plan — check each against the diff)"
+    if [ -f "$RUN/plan.md" ]; then grep -E '^[[:space:]]*(- \[ \]|[0-9]+\.)' "$RUN/plan.md" || echo "(plan has no checklist — compare the plan text with the diff)"; else echo "(no plan)"; fi
+    echo
+    echo "## Plan / brief"
+    cat "$RUN/plan.md" 2>/dev/null || cat "$RUN"/brief.*.md 2>/dev/null || true
+  } > "$RUN/handoff.md"
+  echo
+  echo "=== $NAME: Codex stopped ($reason) ==="
+  echo "Claude tiếp quản: đọc $RUN/handoff.md"
+  exit "$CX_HANDOFF_EXIT"
 }
 
 # Token usage summary from a codex --json log (no node/python needed).
@@ -362,12 +477,12 @@ cx_rules() {  # cx_rules <mode: implement|fix|ask|verify>
       echo "  Then: Goal · Facts (cause with file:line) · numbered Steps (what to change where, file:line) · Targeted test commands · Don'ts · Acceptance criteria · Open questions. A cheaper model implements it: be concrete so it doesn't have to explore."
       ;;
     implement)
-      echo "- Mode: IMPLEMENT A PLAN written by the orchestrator. Do exactly the plan. Only touch files matching \`allowed:\`. If the plan is wrong or needs files outside scope, stop and explain in the report — do not widen scope."
+      echo "- Mode: IMPLEMENT A PLAN written by the orchestrator. Do exactly the plan. Only touch files matching \`allowed:\`${CX_ALWAYS_ALLOWED:+ (also always allowed: $CX_ALWAYS_ALLOWED)}. If the plan is wrong or needs files outside scope, stop and explain in the report — do not widen scope."
       [ "$CX_MAX_FILES" -gt 0 ] 2>/dev/null && echo "- Keep the change small: at most $CX_MAX_FILES files."
       ;;
     fix)
       echo "- Mode: OWN THE WHOLE TASK. Read the code, make your own plan (put it under \`## Plan\` at the top of your report), implement, add tests, run the checks, self-review the diff like a strict reviewer, then report."
-      echo "- Only touch files matching \`allowed:\` in the plan header; anything else fails automated QA."
+      echo "- Only touch files matching \`allowed:\` in the plan header${CX_ALWAYS_ALLOWED:+ (also always allowed: $CX_ALWAYS_ALLOWED)}; anything else fails automated QA."
       echo "- If the worktree already has commits for this task (\`git log --oneline -5\`), this brief is a follow-up: continue from there."
       ;;
     ask)

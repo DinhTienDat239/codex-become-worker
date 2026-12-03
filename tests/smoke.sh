@@ -49,6 +49,9 @@ EOF
 git add -A && git commit -q -m "add codex-become-worker" && git push -q
 export CODEX_BIN="$HERE/tests/fake-codex.sh"
 export FAKE_CODEX_LOG="$T/codex-calls.log"
+# Never read the real ~/.codex quota in tests: a rollout file with plenty left.
+printf '{"payload":{"rate_limits":{"primary":{"used_percent":20.0,"resets_at":%s}}}}\n' $(( $(date +%s) + 3600 )) > "$T/rollout-ok.jsonl"
+export CX_QUOTA_FILE="$T/rollout-ok.jsonl"
 CX="bash .codex-worker/bin/cx"
 
 echo "== doctor"
@@ -121,6 +124,32 @@ echo "== budget: task budget stops retries"
 printf -- '---\nallowed:\n  - src/greet.sh\n---\n# budget test SMOKE_FAIL_FIRST\n' > "$T/plan-f.md"
 if CX_TASK_BUDGET=1 $CX run "$T/plan-f.md" f > "$T/f.log" 2>&1; then die "budget run should end with QA FAIL"; fi
 chk "no retry after budget exceeded" sh -c "grep -q 'budget' '$T/f.log' && test \"\$(grep -c implement .codex-worker/runs/f/tokens.tsv)\" = 1"
+
+echo "== quota: Codex hits its limit mid-task → WIP commit + handoff + exit 75"
+set +e; CX_USAGE_PROFILE=balanced FAKE_CODEX_QUOTA=1 $CX queue g="$T/plan-b.md" h="$T/plan-b.md" > "$T/qq.log" 2>&1; rc=$?; set -e
+chk "queue exit code 75" test "$rc" = 75
+chk "work kept as WIP commit" sh -c "git log -1 --format=%s cx/g | grep -q 'wip(g): Codex hết quota' && git show cx/g:src/partial.txt >/dev/null"
+chk "handoff file written" sh -c "grep -q 'Claude takes over' .codex-worker/runs/g/handoff.md && grep -q 'partial.txt' .codex-worker/runs/g/handoff.md && grep -q '## QA state' .codex-worker/runs/g/handoff.md"
+chk "queue says Claude tiếp quản" grep -q 'Claude tiếp quản: đọc .*g/handoff.md' .codex-worker/runs/queue.md
+chk "queue started no Codex run after the handoff" test ! -d .codex-worker/runs/h/worktree-never-created -a ! -f .codex-worker/runs/h/tokens.tsv
+chk "status shows HANDOFF" sh -c "$CX status | grep -q 'HANDOFF'"
+
+echo "== quota pre-flight: below CX_MIN_QUOTA → Codex not started"
+printf '{"payload":{"rate_limits":{"limit_id":"codex","primary":{"used_percent":97.0,"window_minutes":300,"resets_at":%s},"secondary":{"used_percent":40.0,"window_minutes":10080,"resets_at":%s}}}}\n' $(( $(date +%s) + 3600 )) $(( $(date +%s) + 86400 )) > "$T/rollout-low.jsonl"
+: > "$T/codex-calls.log"
+set +e; CX_QUOTA_FILE="$T/rollout-low.jsonl" CX_MIN_QUOTA=10 $CX run "$T/plan-b.md" k > "$T/k.log" 2>&1; rc=$?; set -e
+chk "pre-flight exit 75" test "$rc" = 75
+chk "no Codex call made" test ! -s "$T/codex-calls.log"
+chk "pre-flight handoff explains" grep -q 'quota below CX_MIN_QUOTA=10%' .codex-worker/runs/k/handoff.md
+CX_QUOTA_FILE="$T/rollout-low.jsonl" $CX doctor > "$T/doc2.log" 2>&1 || true
+chk "doctor shows remaining quota" grep -q '5h-window:3%' "$T/doc2.log"
+
+echo "== always-allowed files + non-Codex reviewer"
+: > "$T/codex-calls.log"
+CX_USAGE_PROFILE=balanced CX_ALWAYS_ALLOWED="CHANGELOG.md" FAKE_CODEX_CHANGELOG=1 CX_REVIEW_CMD='cat > /dev/null; echo NO ISSUES FOUND' \
+  $CX run "$T/plan-b.md" m > "$T/m.log" 2>&1 || { cat "$T/m.log"; die "always-allowed run"; }
+chk "CHANGELOG.md accepted via CX_ALWAYS_ALLOWED" sh -c "grep -q '— PASS' .codex-worker/runs/m/qa.md && git diff --name-only main...cx/m | grep -q CHANGELOG.md"
+chk "review ran on CX_REVIEW_CMD, not Codex" sh -c "grep -q 'NO ISSUES FOUND' .codex-worker/runs/m/review.md && ! grep -q read-only '$T/codex-calls.log'"
 
 if [ $LIVE = 1 ]; then
   echo "== live codex"

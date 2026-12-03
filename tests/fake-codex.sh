@@ -37,6 +37,12 @@ if [ "$SANDBOX" = read-only ]; then
   exit 0
 fi
 cd "$DIR"
+if [ -n "${FAKE_CODEX_QUOTA:-}" ]; then   # simulate the ChatGPT plan limit hitting mid-task
+  echo "partial work" > src/partial.txt
+  echo '{"type":"turn.failed","error":{"message":"You have hit your usage limit. Try again at 3:05 PM."}}'
+  exit 1
+fi
+[ -n "${FAKE_CODEX_CHANGELOG:-}" ] && echo "- greet change" >> CHANGELOG.md
 if grep -q 'Automated QA FAILED' <<< "$PROMPT" || ! grep -q 'SMOKE_FAIL_FIRST' <<< "$PROMPT"; then
   rm -f notes/scratch.txt
   printf '#!/usr/bin/env bash\ngreet() { echo "Hello, ${1:-world}!"; }\n' > src/greet.sh

@@ -64,8 +64,8 @@ Set `CX_USAGE_PROFILE` in `.codex-worker/config.sh` (or per run: `CX_USAGE_PROFI
 | Entry point | `cx fix brief.md name` | `cx run plan.md name` | `cx run plan.md name` |
 | Plain brief accepted by `cx fix` | yes: STRONG model plans (read-only), then FAST implements | no — plan with `allowed:` required (`cx plan` can draft one) | no — plan required |
 | Planner (`CX_PLAN_MODEL`/`CX_PLAN_EFFORT`) | `CX_MODEL_STRONG` / high | `CX_MODEL_STRONG` / medium (only via `cx plan`) | `CX_MODEL_STRONG` / medium (only via `cx plan`) |
-| Implementer (`CX_MODEL`/`CX_EFFORT`) | `CX_MODEL_FAST` / medium | `CX_MODEL_FAST` / medium | `CX_MODEL_FAST` / medium |
-| QA reviewer (`CX_REVIEW_MODEL`/`_EFFORT`) | `CX_MODEL_FAST` / low | `CX_MODEL_FAST` / low | — |
+| Implementer (`CX_MODEL`/`CX_EFFORT`) | `CX_MODEL_FAST` / low | `CX_MODEL_FAST` / low | `CX_MODEL_FAST` / low |
+| QA reviewer | `CX_REVIEW_CMD` (non-Codex) if set, else `CX_MODEL_FAST` / low | same | — |
 | Codex retries on QA FAIL (`CX_RETRY`, resume the same session) | 2 | 2 | 1 |
 | Extra Codex pass on QA WARN | yes | no | no |
 | Codex second-opinion review in QA (`CX_AI_REVIEW`) | yes | yes | no |
@@ -97,6 +97,25 @@ What the toolkit does about it:
 | Big docs re-sent every call | `AGENTS.md` not loaded by default (`CX_LOAD_AGENTS_MD=0`); `cx doctor` warns when `RULES.md` > 8 KB |
 | Not knowing what it cost | `runs/<name>/tokens.tsv` (one row per Codex call: phase, model, input, cached, output, turns, commands), totals in `cx status` and `runs/queue.md` |
 | Runaway tasks | `CX_TASK_BUDGET` stops retries, `CX_QUEUE_BUDGET` stops the queue (input+output tokens, 0 = off) |
+
+## When Codex runs out of quota — handoff to Claude
+
+ChatGPT plans have a 5-hour and a weekly usage window. `cx` handles running out:
+
+- **Pre-flight:** before every Codex run (and before each retry or queued task) `cx` reads the latest `rate_limits`
+  that Codex writes into its session files (`~/.codex/sessions/**/rollout-*.jsonl`: `used_percent`, `resets_at` for
+  the 5 h and weekly windows). With less than `CX_MIN_QUOTA` % left (template default 10), Codex is not started.
+  `cx status` / `cx doctor` show the remaining quota. Unknown (no recent non-ephemeral session) = no check.
+- **Mid-task:** a usage/rate-limit/429 error in Codex's JSON events or stderr, a timeout, or a non-zero exit with no
+  final message stops the task. The script commits the worktree as `wip(<name>): Codex hết quota`, runs QA without
+  the AI review, writes `.codex-worker/runs/<name>/handoff.md` (reason, quota left, git log + diff --stat, QA state,
+  last Codex message, remaining plan items, plan/brief) and **exits 75**.
+- **Queue:** stops starting Codex runs, prints `Claude tiếp quản: đọc <handoff>`, lists tasks not started, exits 75.
+- **Claude:** the skill tells it to finish the task from `handoff.md` in the same worktree, commit, run `cx qa`, then
+  `cx ship` — the same gates Codex had.
+- **AI review without Codex:** set `CX_REVIEW_CMD` (e.g. `claude -p --model haiku`, or a script calling any
+  OpenAI-compatible endpoint) — it receives the prompt + diff on stdin. Otherwise the Codex review is skipped while
+  quota is below `CX_MIN_QUOTA`.
 
 ## Commands
 
@@ -152,6 +171,9 @@ Verdict: **FAIL** (never shipped; Codex retried automatically), **WARN** (`cx sh
 | `CX_USAGE_PROFILE` | `balanced` | see profiles |
 | `CX_MODEL_STRONG` / `CX_MODEL_FAST` | `gpt-6.2-sol` / `gpt-6-luna` | planner model / implementer+reviewer model |
 | `CX_TASK_BUDGET` / `CX_QUEUE_BUDGET` | `0` (off) | token caps (input+output) that stop retries / the queue |
+| `CX_MIN_QUOTA` | `10` in template (`0` = off) | % Codex quota that must be left to start a run; below it → handoff to Claude (exit 75) |
+| `CX_REVIEW_CMD` | | non-Codex reviewer for QA (prompt + diff on stdin) |
+| `CX_ALWAYS_ALLOWED` | | globs allowed in every task on top of the plan (changelog, plan notes); exempt from `CX_FORBIDDEN` |
 | `CX_RESUME` | `1` | retries and follow-ups resume the Codex session |
 | `CX_PLAN_FIRST` | `1` | claude-low `cx fix`: plan pass before implementing |
 | `CX_LANG` | `English` | language of Codex's reports |
@@ -184,6 +206,7 @@ Verdict: **FAIL** (never shipped; Codex retried automatically), **WARN** (`cx sh
     review.md              Codex second-opinion review
     tokens.tsv             one row per Codex call: phase, model, input, cached, output, turns, commands
     session                Codex session id (resumed on retries)
+    handoff.md             written when Codex stopped (quota/timeout) — Claude finishes from here (exit 75)
     codex.<n>.jsonl(.err)  raw logs per attempt (debug only)
     answer.md  verify/     ask / verify output
     shipped                SHA after cx ship
@@ -229,5 +252,6 @@ bản thật.
   - `balanced` — Claude viết plan (có `allowed:`), Codex làm + sửa lại (2 lần), Claude xem diff rồi ship.
   - `claude-high` — Claude lập plan nhỏ, review, chạy app, tự kiểm; Codex chỉ làm phần được giao (model nhanh, 1 lần sửa lại, không AI soát).
 - **Tiết kiệm token** (đo thực tế: 1 lượt sửa ≈ 1,9M token vào, 55–90 lệnh shell): model rẻ làm mọi việc sửa/review, retry nối lại session cũ thay vì đọc lại từ đầu, Codex chỉ chạy test liên quan (bộ test đầy đủ để QA chạy), Codex không đụng git (script lo merge), sổ token `runs/<tên>/tokens.tsv`, ngân sách `CX_TASK_BUDGET` / `CX_QUEUE_BUDGET`.
+- **Hết quota Codex:** kiểm quota trước khi chạy (`CX_MIN_QUOTA`, đọc `rate_limits` trong `~/.codex/sessions`); hết giữa chừng thì script commit `wip(<tên>): Codex hết quota`, chạy QA, viết `runs/<tên>/handoff.md`, thoát mã 75; hàng đợi dừng và báo "Claude tiếp quản: đọc <handoff>"; Claude làm nốt theo handoff, chạy `cx qa` rồi `cx ship`. Review AI trong QA có thể chạy bằng model khác Codex (`CX_REVIEW_CMD`). File luôn được phép sửa (changelog, plan): `CX_ALWAYS_ALLOWED`.
 - **Lệnh chính:** `cx fix`, `cx run`, `cx ask`, `cx queue -j 3 …`, `cx ship`, `cx status`.
 - Chạy được trên macOS, Linux, Windows Git Bash. Kiểm nhanh: `bash tests/smoke.sh` (offline) hoặc `--live`.

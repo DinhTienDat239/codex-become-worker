@@ -11,6 +11,7 @@ echo "project:  $CX_ROOT"
 echo "config:   $CX_CONFIG $([ -f "$CX_CONFIG" ] && echo '(found)' || echo '(missing — using defaults)')"
 echo "rules:    $CX_RULES_FILE $([ -f "$CX_RULES_FILE" ] && echo '(found)' || echo '(missing — built-in template)')"
 echo "$(cx_profile_summary)"
+q=$(cx_quota_left || true); if [ -n "$q" ]; then echo "codex quota: ${q#* } · CX_MIN_QUOTA=$CX_MIN_QUOTA%"; else echo "codex quota: unknown (no recent non-ephemeral Codex session) · CX_MIN_QUOTA=$CX_MIN_QUOTA%"; fi
 echo
 ( cx_find_codex; echo "$CODEX" ) > /dev/null 2>&1 && { cx_find_codex; ok "codex: $CODEX ($("$CODEX" --version 2>/dev/null | head -1))"; } || bad "codex not found (set CODEX_BIN)"
 [ -f "${CODEX_HOME:-$HOME/.codex}/auth.json" ] && ok "codex auth file present (${CODEX_HOME:-~/.codex}/auth.json)" || bad "no codex login — run: codex login  (choose 'Sign in with ChatGPT')"

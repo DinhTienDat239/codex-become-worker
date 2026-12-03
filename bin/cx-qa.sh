@@ -40,14 +40,17 @@ while IFS= read -r g; do [ -n "$g" ] && TESTS+=("$g"); done < <(cx_fm_list "$PLA
 [ ${#ALLOWED[@]} -eq 0 ] && fail "plan has no 'allowed:' list — scope cannot be checked"
 # shellcheck disable=SC2206
 FORBID=($CX_FORBIDDEN)
+# shellcheck disable=SC2206
+ALWAYS=($CX_ALWAYS_ALLOWED)
 CHANGED=()
 SCOPE_OK=1
 while IFS=$'\t' read -r st a b; do
   [ -z "$st" ] && continue
   f=${b:-$a}; CHANGED+=("$f")
   listed=0; for g in ${ALLOWED[@]+"${ALLOWED[@]}"}; do [ "$g" = "$f" ] && listed=1; done
-  if [ ${#ALLOWED[@]} -gt 0 ] && ! cx_match_any "$f" "${ALLOWED[@]}"; then fail "outside plan scope: $st $f"; SCOPE_OK=0
-  elif [ $listed = 0 ] && cx_match_any "$f" "${FORBID[@]}"; then fail "forbidden file (must be listed by exact path in allowed:): $f"; SCOPE_OK=0
+  [ ${#ALWAYS[@]} -gt 0 ] && cx_match_any "$f" "${ALWAYS[@]}" && listed=1   # project-wide allow-list (CX_ALWAYS_ALLOWED)
+  if [ ${#ALLOWED[@]} -gt 0 ] && [ $listed = 0 ] && ! cx_match_any "$f" "${ALLOWED[@]}"; then fail "outside plan scope: $st $f"; SCOPE_OK=0
+  elif [ $listed = 0 ] && cx_match_any "$f" ${FORBID[@]+"${FORBID[@]}"}; then fail "forbidden file (must be listed by exact path in allowed:): $f"; SCOPE_OK=0
   fi
   [ "${st:0:1}" = D ] && [ $listed = 0 ] && { fail "deleted file not listed by exact path in allowed: $f"; SCOPE_OK=0; }
 done < <(git -C "$WT" diff --name-status "$BASE..HEAD")
@@ -116,22 +119,35 @@ i=0
 while IFS= read -r cmd; do [ -z "$cmd" ] && continue; i=$((i + 1)); step "extra check $i" "$cmd"; done <<< "$CX_QA_EXTRA"
 [ -z "$CX_QA_TYPECHECK$CX_QA_TEST$CX_QA_LINT$CX_QA_EXTRA" ] && warn "no QA commands configured (CX_QA_* in .codex-worker/config.sh) — only scope/pattern checks ran"
 
-# ---------- 5. second opinion: Codex reviews the diff read-only ----------
+# ---------- 5. second opinion: an AI reviews the diff read-only ----------
+# Engine: CX_REVIEW_CMD (any non-Codex model; gets the prompt + diff on stdin, prints the review) if set,
+# else Codex (CX_REVIEW_MODEL, read-only) unless Codex quota is below CX_MIN_QUOTA.
 AI=""
+review_prompt() {
+  echo "You are a strict code reviewer. A worker AI implemented the PLAN below in a git worktree."
+  echo "Find REAL defects only: plan not followed or incomplete; logic/edge-case/error-handling bugs; security/permission holes;"
+  echo "stale state or missing deps in UI code; schema/migration mismatches; tests written just to pass (weak asserts, wrong mocks)."
+  echo "No style comments. One line per defect: [CRITICAL|MAJOR|MINOR] file:line — problem — fix."
+  echo "If there are none, reply exactly: NO ISSUES FOUND"
+  echo; echo "=== PLAN ==="; head -c 12000 "$PLAN"
+}
 if [ "$CX_AI_REVIEW" = 1 ] && [ -n "$COMMITS" ]; then
-  echo "… AI review (Codex, read-only)"
-  REVIEW_LOG="$RUN/review.jsonl"
-  {
-    echo "You are a strict code reviewer. A worker AI implemented the PLAN below in this git worktree."
-    echo "Inspect the change with: git diff $BASE..HEAD   (read surrounding code as needed). Do not modify anything."
-    echo "Find REAL defects only: plan not followed or incomplete; logic/edge-case/error-handling bugs; security/permission holes;"
-    echo "stale state or missing deps in UI code; schema/migration mismatches; tests written just to pass (weak asserts, wrong mocks)."
-    echo "No style comments. One line per defect: [CRITICAL|MAJOR|MINOR] file:line — problem — fix."
-    echo "If there are none, reply exactly: NO ISSUES FOUND"
-    echo; echo "=== PLAN ==="; head -c 12000 "$PLAN"
-  } | ( CX_EFFORT=$CX_REVIEW_EFFORT CX_MODEL=$CX_REVIEW_MODEL; cx_codex_exec "$WT" read-only "$RUN/review.md" "$REVIEW_LOG" 0; rc=$?; cx_ledger "$RUN" review "$REVIEW_LOG"; exit $rc ) || true
+  rm -f "$RUN/review.md"
+  if [ -n "$CX_REVIEW_CMD" ]; then
+    echo "… AI review ($CX_REVIEW_CMD)"
+    { review_prompt; echo; echo "=== DIFF ($BASE..HEAD) ==="; git -C "$WT" diff "$BASE..HEAD" | head -c 60000; } \
+      | (cd "$WT" && timeout 900 bash -c "$CX_REVIEW_CMD") > "$RUN/review.md" 2> "$RUN/review.err" || true
+  elif cx_quota_low; then
+    warn "AI review skipped: Codex quota below CX_MIN_QUOTA=$CX_MIN_QUOTA% — orchestrator must review the diff itself"
+  else
+    echo "… AI review (Codex $CX_REVIEW_MODEL, read-only)"
+    REVIEW_LOG="$RUN/review.jsonl"
+    { review_prompt; echo; echo "Inspect the change with: git diff $BASE..HEAD   (read surrounding code as needed). Do not modify anything."; } \
+      | ( CX_EFFORT=$CX_REVIEW_EFFORT CX_MODEL=$CX_REVIEW_MODEL; cx_codex_exec "$WT" read-only "$RUN/review.md" "$REVIEW_LOG" 0; rc=$?; cx_ledger "$RUN" review "$REVIEW_LOG"; exit $rc ) || true
+  fi
   AI=$(cat "$RUN/review.md" 2>/dev/null || true)
-  if [ -z "$AI" ]; then warn "AI review did not run (see $REVIEW_LOG.err) — orchestrator must review the diff itself"
+  if cx_quota_low && [ -z "$CX_REVIEW_CMD" ]; then :
+  elif [ -z "$AI" ]; then warn "AI review did not run (see $RUN/review.err or review.jsonl.err) — orchestrator must review the diff itself"
   elif grep -q '\[CRITICAL\]' <<< "$AI"; then warn "AI review reports CRITICAL issues — check each before shipping"
   elif grep -qE '\[(MAJOR|MINOR)\]' <<< "$AI"; then warn "AI review has remarks — check each"
   else pass "AI review: no issues"; fi

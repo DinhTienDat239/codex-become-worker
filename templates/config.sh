@@ -17,9 +17,18 @@
 # Real runs: one implement run ≈ 1–2M input (≈95% cached) + 10–20k output.
 : "${CX_TASK_BUDGET:=0}"           # stop retrying a task beyond this, e.g. 4000000
 : "${CX_QUEUE_BUDGET:=0}"          # stop cx queue beyond this, e.g. 15000000
+# Quota guard (ChatGPT plan windows, read from ~/.codex/sessions rate_limits). With less than this % left, Codex is
+# not started; when Codex hits its limit mid-task the work is committed as WIP and handed to Claude
+# (exit 75 + .codex-worker/runs/<name>/handoff.md). 0 = no pre-flight check (mid-task detection always on).
+: "${CX_MIN_QUOTA:=10}"
+# AI review inside QA on a NON-Codex model (saves Codex quota): a command that reads the prompt + diff on stdin and
+# prints the review. Empty = Codex (CX_REVIEW_MODEL), skipped while quota < CX_MIN_QUOTA. Examples:
+#   CX_REVIEW_CMD='claude -p --model haiku'          (Claude Code CLI; uses Claude quota)
+#   CX_REVIEW_CMD='bash scripts/review-openai-compatible.sh'
+: "${CX_REVIEW_CMD:=}"
 # Optional hard overrides of the profile (leave commented to follow the profile):
 # : "${CX_MODEL:=gpt-6-luna}"      # implementer model
-# : "${CX_EFFORT:=medium}"         # low | medium | high
+# : "${CX_EFFORT:=low}"            # implementer effort: low (default) | medium | high
 # : "${CX_PLAN_MODEL:=gpt-6.2-sol}" "${CX_PLAN_EFFORT:=high}"
 # : "${CX_REVIEW_MODEL:=gpt-6-luna}" "${CX_REVIEW_EFFORT:=low}"
 # : "${CX_RESUME:=1}"              # retries resume the same Codex session instead of re-exploring
@@ -56,6 +65,8 @@
 # Scope used when Codex plans from a plain brief (claude-low).
 : "${CX_ALLOWED_DEFAULT:=__ALLOWED__}"
 # Never changed unless a plan lists the exact path in allowed:.
+# Always allowed on top of every plan (changelog, plan notes…). Also exempt from CX_FORBIDDEN.
+: "${CX_ALWAYS_ALLOWED:=}"
 : "${CX_FORBIDDEN:=.codex-worker/** .github/** .env* package-lock.json yarn.lock pnpm-lock.yaml}"
 
 # ---- QA (run inside the worktree; empty = skipped) --------------------------------------------

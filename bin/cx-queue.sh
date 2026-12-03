@@ -30,6 +30,8 @@ SUM="$CX_RUNS/queue.md"
 note() { echo "- $(date '+%Y-%m-%d %H:%M') $*" | tee -a "$SUM"; }
 queue_tokens() { local s=0 it; for it in "${ITEMS[@]}"; do s=$((s + $(cx_task_tokens "${it%%=*}"))); done; echo $s; }
 over_queue_budget() { [ "$CX_QUEUE_BUDGET" -gt 0 ] 2>/dev/null && [ "$(queue_tokens)" -gt "$CX_QUEUE_BUDGET" ]; }
+handed_off() { local it; for it in "${ITEMS[@]}"; do [ -f "$CX_RUNS/${it%%=*}/handoff.md" ] && echo "${it%%=*}"; done; return 0; }
+takeover() { local n; for n in $(handed_off); do note "$n: Codex stopped — Claude tiếp quản: đọc $CX_RUNS/$n/handoff.md"; done; }
 
 kind_of() {  # kind_of <file-or-ship>
   if [ "$1" = ship ]; then echo ship
@@ -76,12 +78,17 @@ if [ $DRY = 1 ]; then
   exit 0
 fi
 
+for it in "${ITEMS[@]}"; do [ "${it#*=}" = ship ] || rm -f "$CX_RUNS/${it%%=*}/handoff.md"; done   # stale handoffs from earlier runs
 echo "# Codex queue — $(date '+%Y-%m-%d %H:%M') — $(cx_profile_summary)" >> "$SUM"
 
 if [ "$CX_AUTO_SHIP" = 1 ]; then
   for it in "${ITEMS[@]}"; do
     n=${it%%=*}; f=${it#*=}
-    [ "$f" != ship ] && { note "$n: Codex starts ($f)"; run_one "$n" "$f" || true; }
+    if [ "$f" != ship ]; then
+      if cx_quota_low; then note "Codex quota below CX_MIN_QUOTA=$CX_MIN_QUOTA% ($(cx_quota_left)) — QUEUE STOPPED before $n. Claude tiếp quản the remaining tasks."; exit "$CX_HANDOFF_EXIT"; fi
+      note "$n: Codex starts ($f)"; rc=0; run_one "$n" "$f" || rc=$?
+      if [ $rc = "$CX_HANDOFF_EXIT" ] || [ -n "$(handed_off)" ]; then takeover; note "QUEUE STOPPED — no new Codex runs."; exit "$CX_HANDOFF_EXIT"; fi
+    fi
     V=$(cx_verdict "$n")
     case "$V" in PASS|WARN) ;; *) note "$n: QA ${V:-missing} after retries — QUEUE STOPPED. See $CX_RUNS/$n/qa.md"; exit 1 ;; esac
     note "$n: QA $V → ship"
@@ -96,6 +103,7 @@ if [ "$CX_AUTO_SHIP" = 1 ]; then
 fi
 
 # Review mode: run in parallel (bounded), stop before shipping.
+STOPPED=0
 PIDS=()
 for it in "${ITEMS[@]}"; do
   n=${it%%=*}; f=${it#*=}
@@ -106,14 +114,20 @@ for it in "${ITEMS[@]}"; do
   fi
   while [ "$(jobs -rp | wc -l | tr -d ' ')" -ge "$JOBS" ]; do sleep 5; done
   if over_queue_budget; then note "queue budget CX_QUEUE_BUDGET=$CX_QUEUE_BUDGET reached ($(queue_tokens) tokens) — not starting $n or later tasks"; break; fi
+  if [ -n "$(handed_off)" ]; then note "a task handed off (Codex stopped) — not starting $n or later tasks"; STOPPED=1; break; fi
+  if cx_quota_low; then note "Codex quota below CX_MIN_QUOTA=$CX_MIN_QUOTA% ($(cx_quota_left)) — not starting $n or later tasks"; STOPPED=1; break; fi
   note "$n: Codex starts ($f)"
   run_one "$n" "$f" &
   PIDS+=($!)
 done
 wait
+[ -n "$(handed_off)" ] && { takeover; STOPPED=1; }
 for it in "${ITEMS[@]}"; do
   n=${it%%=*}; f=${it#*=}
   [ "$f" = ship ] && continue
+  if [ ! -f "$CX_RUNS/$n/qa.md" ] && [ ! -f "$CX_RUNS/$n/handoff.md" ]; then note "$n: not started — Claude tiếp quản (brief/plan: $f)"; continue; fi
   note "$n: QA $(cx_verdict "$n") · $(cx_task_tokens_line "$n") — review: $CX_RUNS/$n/report.md, $CX_RUNS/$n/qa.md, git diff $CX_BASE_BRANCH...$CX_BRANCH_PREFIX$n"
 done
-note "queue done · $(queue_tokens) tokens in+out — waiting for orchestrator review (cx ship <name>)."
+[ "$STOPPED" = 1 ] || note "queue done · $(queue_tokens) tokens in+out — waiting for orchestrator review (cx ship <name>)."
+[ "$STOPPED" = 1 ] && { note "QUEUE STOPPED early — Claude tiếp quản tasks with a handoff and any not started."; exit "$CX_HANDOFF_EXIT"; }
+exit 0

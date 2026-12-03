@@ -1,6 +1,6 @@
 ---
 name: codex-worker
-description: Delegate coding work to Codex CLI (runs on the user's ChatGPT plan) with the `cx` toolkit in .codex-worker/ — brief or plan a task, run several Codex workers in parallel git worktrees, read their reports and QA verdicts, then ship. Use whenever the user asks to hand work to Codex, run "cx", run workers/a queue, save Claude usage, or when the project's CLAUDE.md says Codex is the worker.
+description: Delegate coding work to Codex CLI (runs on the user's ChatGPT plan) with the `cx` toolkit in .codex-worker/ — brief or plan a task, run several Codex workers in parallel git worktrees, read their reports and QA verdicts, then ship. If a cx command exits 75 or a handoff.md exists, Codex is out of quota and Claude finishes the task. Use whenever the user asks to hand work to Codex, run "cx", run workers/a queue, save Claude usage, or when the project's CLAUDE.md says Codex is the worker.
 ---
 
 # Codex as worker (`cx`)
@@ -76,6 +76,26 @@ QA runs one at a time by default. Don't run two tasks that edit the same files �
    - **WARN** → check every warning and AI-review remark yourself; ship only with `CX_ACCEPT_WARN=1`.
    - **PASS** → in balanced/claude-high still read `git diff <base>...cx/<name>`.
 3. Never repeat Codex's PASS claims to the user without the QA verdict behind them.
+
+## 4b. Codex ran out of quota → you take over (exit code 75)
+
+Any `cx` command exits **75** when Codex can't continue: the ChatGPT plan limit hit mid-task (usage/rate limit,
+429), a timeout, a crash without a final message, or the pre-flight check found less than `CX_MIN_QUOTA` % left.
+The script has already committed Codex's partial work as `wip(<name>): Codex hết quota` (nothing is lost) and written
+`.codex-worker/runs/<name>/handoff.md` (reason, quota left, git log + diff --stat, QA state, last Codex message,
+remaining plan items, the plan/brief). `cx queue` stops starting Codex runs and prints
+`Claude tiếp quản: đọc <handoff>`; tasks it never started are listed as "not started".
+
+When you see exit 75 or a `handoff.md` (`cx status` shows HANDOFF):
+1. Read `handoff.md` — not the logs. Tell the user in one line that Codex is out of quota and you are taking over.
+2. Finish the task yourself in the worktree `.codex-worker/worktrees/<name>` (branch `cx/<name>`): same plan, same
+   `allowed:` scope, same rules (`.codex-worker/RULES.md`). Remove junk the WIP commit may contain.
+3. Commit there: `git -C .codex-worker/worktrees/<name> add -A && git -C … commit -m "cx(<name>): finish (Claude)"`.
+4. Run the same QA: `cx qa <name>` (the Codex AI review is skipped while quota is low; review the diff yourself,
+   or set `CX_REVIEW_CMD` to a non-Codex reviewer). FAIL → fix and re-run.
+5. PASS → `cx ship <name>`. Tasks the queue never started: do them yourself too, or wait for the quota reset
+   (`cx status` shows quota left and the reset is in `handoff.md`) and re-run the queue.
+Never loop on Codex while it is out of quota, and never lower `CX_MIN_QUOTA` to force a run.
 
 ## 5. Ship
 

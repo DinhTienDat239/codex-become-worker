@@ -24,6 +24,11 @@ BRIEF="$RUN/brief.$MODE.md"
 if [ "$BRIEF_IN" = - ]; then cat > "$BRIEF"; else cp "$BRIEF_IN" "$BRIEF"; fi
 [ -s "$BRIEF" ] || cx_die "empty brief"
 cd "$CX_ROOT"
+rm -f "$RUN/handoff.md"
+if cx_quota_low; then
+  [ "$MODE" = fix ] && cx_handoff "quota below CX_MIN_QUOTA=$CX_MIN_QUOTA% ($(cx_quota_left)) — Codex not started"
+  echo "Codex quota below CX_MIN_QUOTA=$CX_MIN_QUOTA% ($(cx_quota_left)) — not starting $MODE. Claude: do it yourself." >&2; exit "$CX_HANDOFF_EXIT"
+fi
 
 make_plan() {  # planner run in the task worktree (read-only) → $RUN/plan.md; falls back to a wrapped brief
   cx_worktree "$NAME"
@@ -35,6 +40,8 @@ make_plan() {  # planner run in the task worktree (read-only) → $RUN/plan.md; 
     echo; echo "## Task from the human"; cat "$BRIEF"
   } | ( CX_MODEL=$CX_PLAN_MODEL CX_EFFORT=$CX_PLAN_EFFORT; cx_codex_exec "$WT" read-only "$out" "$log" 0; rc=$?; cx_ledger "$RUN" plan "$log"; exit $rc ) || code=$?
   cx_info "planner exit $code · $(cx_tokens "$log")"
+  local why; why=$(cx_codex_failure "$log" "$code" "$out")
+  cx_is_quota "$why" && cx_handoff "$why (during planning)" "$log"
   # Strip anything before the front matter (models sometimes add a preface or a code fence).
   if [ -s "$out" ]; then awk 'f || /^---[ \t]*$/ {f=1; print}' "$out" | sed '/^```/d' > "$out.clean"; fi
   if [ -s "$out.clean" ] && cx_plan_has_scope "$out.clean"; then
@@ -96,6 +103,8 @@ CODE=0
   echo; echo "## Task from the human"; cat "$BRIEF"
 } | cx_codex_exec "$DIR" "$SANDBOX" "$OUT" "$LOG" "$NET" || CODE=$?
 cx_ledger "$RUN" "$MODE" "$LOG"
+WHY=$(cx_codex_failure "$LOG" "$CODE" "$OUT")
+if cx_is_quota "$WHY"; then echo "Codex stopped: $WHY — Claude: do this $MODE yourself." >&2; exit "$CX_HANDOFF_EXIT"; fi
 cx_info "codex exit $CODE · $(cx_tokens "$LOG")"
 echo "answer: $OUT"
 echo "--- CODEX ---"
