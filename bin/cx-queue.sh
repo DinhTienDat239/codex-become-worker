@@ -28,6 +28,8 @@ cd "$CX_ROOT"
 mkdir -p "$CX_RUNS"
 SUM="$CX_RUNS/queue.md"
 note() { echo "- $(date '+%Y-%m-%d %H:%M') $*" | tee -a "$SUM"; }
+queue_tokens() { local s=0 it; for it in "${ITEMS[@]}"; do s=$((s + $(cx_task_tokens "${it%%=*}"))); done; echo $s; }
+over_queue_budget() { [ "$CX_QUEUE_BUDGET" -gt 0 ] 2>/dev/null && [ "$(queue_tokens)" -gt "$CX_QUEUE_BUDGET" ]; }
 
 kind_of() {  # kind_of <file-or-ship>
   if [ "$1" = ship ]; then echo ship
@@ -86,9 +88,10 @@ if [ "$CX_AUTO_SHIP" = 1 ]; then
     if ! CX_ACCEPT_WARN=1 bash "$CX_BIN_DIR/cx-ship.sh" "$n" > "$CX_RUNS/$n/ship.log" 2>&1; then
       note "$n: ship FAILED — QUEUE STOPPED. $(tail -3 "$CX_RUNS/$n/ship.log" | tr '\n' ' ')"; exit 1
     fi
-    note "$n: shipped $(cat "$CX_RUNS/$n/shipped" 2>/dev/null)"
+    note "$n: shipped $(cat "$CX_RUNS/$n/shipped" 2>/dev/null) · $(cx_task_tokens_line "$n")"
+    if over_queue_budget; then note "queue budget CX_QUEUE_BUDGET=$CX_QUEUE_BUDGET reached ($(queue_tokens) tokens) — QUEUE STOPPED before the next task"; exit 1; fi
   done
-  note "queue done."
+  note "queue done · $(queue_tokens) tokens in+out."
   exit 0
 fi
 
@@ -102,6 +105,7 @@ for it in "${ITEMS[@]}"; do
     continue
   fi
   while [ "$(jobs -rp | wc -l | tr -d ' ')" -ge "$JOBS" ]; do sleep 5; done
+  if over_queue_budget; then note "queue budget CX_QUEUE_BUDGET=$CX_QUEUE_BUDGET reached ($(queue_tokens) tokens) — not starting $n or later tasks"; break; fi
   note "$n: Codex starts ($f)"
   run_one "$n" "$f" &
   PIDS+=($!)
@@ -110,6 +114,6 @@ wait
 for it in "${ITEMS[@]}"; do
   n=${it%%=*}; f=${it#*=}
   [ "$f" = ship ] && continue
-  note "$n: QA $(cx_verdict "$n" || echo missing) — review: $CX_RUNS/$n/report.md, $CX_RUNS/$n/qa.md, git diff $CX_BASE_BRANCH...$CX_BRANCH_PREFIX$n"
+  note "$n: QA $(cx_verdict "$n") · $(cx_task_tokens_line "$n") — review: $CX_RUNS/$n/report.md, $CX_RUNS/$n/qa.md, git diff $CX_BASE_BRANCH...$CX_BRANCH_PREFIX$n"
 done
-note "queue done — waiting for orchestrator review (cx ship <name>)."
+note "queue done · $(queue_tokens) tokens in+out — waiting for orchestrator review (cx ship <name>)."

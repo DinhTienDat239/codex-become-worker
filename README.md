@@ -62,10 +62,11 @@ Set `CX_USAGE_PROFILE` in `.codex-worker/config.sh` (or per run: `CX_USAGE_PROFI
 | **Claude's job** | write a short brief, read the final report | write the plan, review the diff, ship | plan, review diff, run the app, verify |
 | **Codex's job** | plan + implement + test + retry + verify | implement + test + retry + verify | implement small scoped plans |
 | Entry point | `cx fix brief.md name` | `cx run plan.md name` | `cx run plan.md name` |
-| Plain brief accepted by `cx fix` | yes (scope = `CX_ALLOWED_DEFAULT`) | no — plan with `allowed:` required | no — plan required |
-| Model (`CX_MODEL`) | `CX_MODEL_STRONG` | `CX_MODEL_STRONG` | `CX_MODEL_FAST` |
-| Reasoning effort (`CX_EFFORT`) | high | medium | medium |
-| Codex retries on QA FAIL (`CX_RETRY`) | 3 | 2 | 1 |
+| Plain brief accepted by `cx fix` | yes: STRONG model plans (read-only), then FAST implements | no — plan with `allowed:` required (`cx plan` can draft one) | no — plan required |
+| Planner (`CX_PLAN_MODEL`/`CX_PLAN_EFFORT`) | `CX_MODEL_STRONG` / high | `CX_MODEL_STRONG` / medium (only via `cx plan`) | `CX_MODEL_STRONG` / medium (only via `cx plan`) |
+| Implementer (`CX_MODEL`/`CX_EFFORT`) | `CX_MODEL_FAST` / medium | `CX_MODEL_FAST` / medium | `CX_MODEL_FAST` / medium |
+| QA reviewer (`CX_REVIEW_MODEL`/`_EFFORT`) | `CX_MODEL_FAST` / low | `CX_MODEL_FAST` / low | — |
+| Codex retries on QA FAIL (`CX_RETRY`, resume the same session) | 2 | 2 | 1 |
 | Extra Codex pass on QA WARN | yes | no | no |
 | Codex second-opinion review in QA (`CX_AI_REVIEW`) | yes | yes | no |
 | `cx queue` ships automatically (`CX_AUTO_SHIP`) | yes | no — stops for review | no — stops for review |
@@ -80,6 +81,23 @@ Rule of thumb: **claude-low** when Claude usage is the bottleneck and tasks are 
 **balanced** for everyday work; **claude-high** for risky areas (auth, money, migrations) or when the ChatGPT quota
 is the scarce one.
 
+## Keeping Codex cheap — lessons from real runs
+
+Measured on a real TypeScript monorepo: one implement run ≈ **1.9M input tokens (1.8M cached) + 13k output,
+55–90 shell commands**. Codex re-sends the whole conversation on every tool call, so cost ≈ commands × context size.
+What the toolkit does about it:
+
+| Cost driver | What cx does |
+|---|---|
+| Expensive model doing everything | the cheap model (`CX_MODEL_FAST`) implements, fixes and reviews in every profile; the strong model only writes plans |
+| Vague briefs → exploring | claude-low splits `cx fix` into a strong read-only **plan** pass (file:line steps, `allowed:` scope) + a cheap implement pass; balanced/claude-high require a plan. Vague briefs cost ~2× a file:line plan. |
+| Retries re-exploring from scratch | QA-fail retries and same-name follow-ups **resume the Codex session** (`codex exec resume <id>`) and send only the QA findings (`CX_RESUME=1`) |
+| Codex running the full suite, then QA running it again | rules tell Codex: targeted tests only, cap output (`\| tail -40`, `rg -l`, line ranges); the full suite runs once, in QA |
+| Codex fighting the sandbox over git | rules forbid git writes and workarounds; merges happen in scripts (`cx sync`, `cx ship`) |
+| Big docs re-sent every call | `AGENTS.md` not loaded by default (`CX_LOAD_AGENTS_MD=0`); `cx doctor` warns when `RULES.md` > 8 KB |
+| Not knowing what it cost | `runs/<name>/tokens.tsv` (one row per Codex call: phase, model, input, cached, output, turns, commands), totals in `cx status` and `runs/queue.md` |
+| Runaway tasks | `CX_TASK_BUDGET` stops retries, `CX_QUEUE_BUDGET` stops the queue (input+output tokens, 0 = off) |
+
 ## Commands
 
 All commands: `bash .codex-worker/bin/cx <command>` from anywhere in the repo.
@@ -87,13 +105,15 @@ All commands: `bash .codex-worker/bin/cx <command>` from anywhere in the repo.
 | Command | What it does | Output |
 |---|---|---|
 | `cx ask <brief\|-> <name>` | read-only investigation / question | `runs/<name>/answer.md` |
-| `cx fix <brief\|-> <name>` | Codex owns the task (claude-low); a brief *with* `allowed:` front matter is treated as a plan; re-run with the same name = follow-up | `runs/<name>/report.md`, `qa.md` |
+| `cx plan <brief\|-> <name>` | planner model (read-only) writes a file:line plan with `allowed:`; review/edit it, then `cx run` it | `runs/<name>/plan.md` |
+| `cx fix <brief\|-> <name>` | claude-low: plan pass + implement pass; a brief *with* `allowed:` front matter is treated as a plan; re-run with the same name = follow-up (resumes the session) | `runs/<name>/report.md`, `qa.md` |
 | `cx run <plan.md> <name> [base]` | Codex implements your plan in worktree `cx/<name>` | same |
 | `cx verify <brief\|-> <name>` | Codex checks `CX_VERIFY_URL` (network on, writes only to its run dir) | `runs/<name>/verify/report.md` |
 | `cx qa <name>` | re-run QA | `runs/<name>/qa.md` |
 | `cx ship <name> [--dry-run] [--no-clean] [--no-verify]` | merge → precheck → push → deploy → health → verify → clean (no AI) | `runs/<name>/shipped` |
 | `cx queue [-j N] [--dry-run] a=brief.md b=plan.md c=ship` | batch: sequential with auto-ship (claude-low), else parallel up to N and stop for review | `runs/queue.md` |
-| `cx status` | table of tasks, verdicts, shipped SHAs | |
+| `cx sync <name>` | merge the latest base into `cx/<name>` (script does it — Codex can't write git) | |
+| `cx status` | table of tasks, verdicts, tokens, shipped SHAs | |
 | `cx clean <name> [--force] [--purge]` | remove worktree + branch (reports kept unless `--purge`) | |
 | `cx doctor [--live]` | find codex, check login/config; `--live` = one "Reply OK" call (~17k tokens, mostly cached) | |
 | `cx profile` | effective profile settings | |
@@ -130,7 +150,10 @@ Verdict: **FAIL** (never shipped; Codex retried automatically), **WARN** (`cx sh
 | Variable | Default | Purpose |
 |---|---|---|
 | `CX_USAGE_PROFILE` | `balanced` | see profiles |
-| `CX_MODEL_STRONG` / `CX_MODEL_FAST` | `gpt-6.2-sol` / `gpt-6-luna` | model names the profiles use |
+| `CX_MODEL_STRONG` / `CX_MODEL_FAST` | `gpt-6.2-sol` / `gpt-6-luna` | planner model / implementer+reviewer model |
+| `CX_TASK_BUDGET` / `CX_QUEUE_BUDGET` | `0` (off) | token caps (input+output) that stop retries / the queue |
+| `CX_RESUME` | `1` | retries and follow-ups resume the Codex session |
+| `CX_PLAN_FIRST` | `1` | claude-low `cx fix`: plan pass before implementing |
 | `CX_LANG` | `English` | language of Codex's reports |
 | `CX_BASE_BRANCH`, `CX_REMOTE`, `CX_BRANCH_PREFIX` | detected, `origin`, `cx/` | git layout |
 | `CX_SHARE_DIRS` | `node_modules` / `.venv` if found | shared into worktrees (macOS APFS clone, Linux symlink, Windows junction; `CX_SHARE_MODE`) |
@@ -159,6 +182,8 @@ Verdict: **FAIL** (never shipped; Codex retried automatically), **WARN** (`cx sh
     report.md              Codex's final report  ← the orchestrator reads this
     qa.md                  QA verdict + details  ← and this
     review.md              Codex second-opinion review
+    tokens.tsv             one row per Codex call: phase, model, input, cached, output, turns, commands
+    session                Codex session id (resumed on retries)
     codex.<n>.jsonl(.err)  raw logs per attempt (debug only)
     answer.md  verify/     ask / verify output
     shipped                SHA after cx ship
@@ -174,7 +199,8 @@ Verdict: **FAIL** (never shipped; Codex retried automatically), **WARN** (`cx sh
 - **Linux**: shared dirs are symlinks.
 - Codex's sandbox keeps `.git` read-only: Codex never commits; the script commits after each attempt.
 - Codex runs with `--ignore-user-config` (no desktop plugins/MCP → fewer tokens) and `--ephemeral`.
-  Each run costs ~15–30k tokens of fixed overhead, mostly cached.
+  Each Codex call has ~15–30k tokens of fixed overhead, mostly cached; a real implement run is 1–2M input tokens
+  (see "Keeping Codex cheap").
 - Don't edit `.codex-worker/bin/*` while a run is in progress — bash reads scripts lazily.
 
 ## Tests
@@ -199,8 +225,9 @@ bản thật.
 - **Cài vào dự án:** `bash install.sh <thư-mục-dự-án> --claude-md`, chọn profile, sửa `.codex-worker/config.sh`
   (lệnh QA, deploy, URL kiểm) và viết `.codex-worker/RULES.md` (luật dự án cho Codex), rồi `cx doctor --live`.
 - **Chia usage** (`CX_USAGE_PROFILE`):
-  - `claude-low` — Claude chỉ viết brief ngắn và đọc báo cáo cuối; Codex tự lập plan, sửa, test, sửa lại khi QA trượt (3 lần), tự kiểm sau deploy; hàng đợi tự ship.
+  - `claude-low` — Claude chỉ viết brief ngắn và đọc báo cáo cuối; Codex tự lập plan, sửa, test, sửa lại khi QA trượt (2 lần), tự kiểm sau deploy; hàng đợi tự ship. Model mạnh chỉ lập plan (chỉ đọc), model rẻ làm.
   - `balanced` — Claude viết plan (có `allowed:`), Codex làm + sửa lại (2 lần), Claude xem diff rồi ship.
   - `claude-high` — Claude lập plan nhỏ, review, chạy app, tự kiểm; Codex chỉ làm phần được giao (model nhanh, 1 lần sửa lại, không AI soát).
+- **Tiết kiệm token** (đo thực tế: 1 lượt sửa ≈ 1,9M token vào, 55–90 lệnh shell): model rẻ làm mọi việc sửa/review, retry nối lại session cũ thay vì đọc lại từ đầu, Codex chỉ chạy test liên quan (bộ test đầy đủ để QA chạy), Codex không đụng git (script lo merge), sổ token `runs/<tên>/tokens.tsv`, ngân sách `CX_TASK_BUDGET` / `CX_QUEUE_BUDGET`.
 - **Lệnh chính:** `cx fix`, `cx run`, `cx ask`, `cx queue -j 3 …`, `cx ship`, `cx status`.
 - Chạy được trên macOS, Linux, Windows Git Bash. Kiểm nhanh: `bash tests/smoke.sh` (offline) hoặc `--live`.

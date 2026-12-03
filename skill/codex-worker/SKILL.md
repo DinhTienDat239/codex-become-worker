@@ -16,9 +16,10 @@ Run `cx profile` once per session. `CX_USAGE_PROFILE` in `.codex-worker/config.s
 
 | | claude-low | balanced | claude-high |
 |---|---|---|---|
-| Who plans | Codex (from your brief) | **you** write a plan with `allowed:` | **you**, small tight plans (≤ ~8 files) |
+| Who plans | Codex: strong model, read-only plan pass | **you** write a plan with `allowed:` | **you**, small tight plans (≤ ~8 files) |
 | Start with | `cx fix brief.md name` | `cx run plan.md name` | `cx run plan.md name` |
-| QA FAIL retries by Codex | 3 (+1 pass on WARN) | 2 | 1, then you fix the plan |
+| Who implements | cheap model (`CX_MODEL_FAST`) | cheap model | cheap model |
+| QA FAIL retries (resume same session) | 2 (+1 pass on WARN) | 2 | 1, then you fix the plan |
 | AI second-opinion review in QA | yes | yes | no — you review |
 | Diff review before ship | no (QA + report) | **you** read the diff | **you** read the diff + run the app |
 | `cx queue` ships automatically | yes | no | no |
@@ -60,7 +61,9 @@ Keep one concern per plan. Bigger work = several plans run in parallel.
 | Follow-up on the same task | `cx fix followup.md name` (same name reuses the worktree and scope) |
 | Several at once | `cx queue -j 3 a=plan-a.md b=plan-b.md c=brief-c.md` |
 | Check without spending tokens | `cx queue --dry-run …`, `cx ship name --dry-run` |
-| Overview | `cx status` |
+| Draft a plan with Codex (strong model, read-only) | `cx plan brief.md name` → edit `runs/name/plan.md` → `cx run` it |
+| Task branch behind base | `cx sync name` (script merges; never ask Codex to merge) |
+| Overview (verdicts, tokens) | `cx status` |
 
 Parallel runs are safe: each task has its own worktree `.codex-worker/worktrees/<name>` and branch `cx/<name>`;
 QA runs one at a time by default. Don't run two tasks that edit the same files — merge conflicts land on you.
@@ -85,6 +88,14 @@ another deploy route. Abandon a task with `cx clean name --force`.
 
 Short: what was done (task name, QA verdict, shipped SHA / URL), what's blocked and why, open questions Codex
 raised that need the user's decision.
+
+## Token economy (measured: one implement run ≈ 2M input tokens, 55–90 shell commands)
+
+- A file:line plan costs about half of a vague "explore and fix" brief. In balanced/claude-high, spend your tokens on precise plans; in claude-low, let `cx fix` do its plan pass.
+- Don't tell Codex to run the full test suite or to "verify everything" — QA does that once. Name the targeted tests in `tests:`.
+- Don't ask Codex to merge, rebase or commit. Use `cx sync` / `cx ship`.
+- Keep `.codex-worker/RULES.md` short (< 8 KB): it is re-sent on every tool call.
+- Per-task cost: `runs/<name>/tokens.tsv`; caps: `CX_TASK_BUDGET`, `CX_QUEUE_BUDGET`. Report token totals to the user with results.
 
 ## Pitfalls
 

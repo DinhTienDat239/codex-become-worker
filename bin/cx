@@ -6,7 +6,8 @@ cmd=${1:-help}; [ $# -gt 0 ] && shift
 case "$cmd" in
   run)     exec bash "$D/cx-worker.sh" "$@" ;;
   task)    exec bash "$D/cx-task.sh" "$@" ;;
-  ask|fix|verify) exec bash "$D/cx-task.sh" "$cmd" "$@" ;;
+  ask|plan|fix|verify) exec bash "$D/cx-task.sh" "$cmd" "$@" ;;
+  sync)    exec bash "$D/cx-sync.sh" "$@" ;;
   qa)      exec bash "$D/cx-qa.sh" "$@" ;;
   ship)    exec bash "$D/cx-ship.sh" "$@" ;;
   queue)   exec bash "$D/cx-queue.sh" "$@" ;;
@@ -19,13 +20,15 @@ case "$cmd" in
 cx — Claude (or you) orchestrates, Codex CLI does the work on your ChatGPT plan.
 
   cx ask    <brief|-> <name>         read-only question/investigation      → runs/<name>/answer.md
+  cx plan   <brief|-> <name>         planner model writes a file:line plan  → runs/<name>/plan.md
   cx fix    <brief|-> <name>         Codex plans+implements in a worktree  → runs/<name>/report.md, qa.md
   cx run    <plan.md> <name> [base]  Codex implements YOUR plan (allowed: scope)
   cx verify <brief|-> <name>         Codex checks the deployed build       → runs/<name>/verify/report.md
   cx qa     <name>                   re-run QA on a task branch
+  cx sync   <name>                   merge latest base into the task branch (script, not Codex)
   cx ship   <name> [--dry-run]       merge into base branch, push, deploy, health check, (verify), clean
   cx queue  [-j N] [--dry-run] a=brief.md b=plan.md c=ship
-  cx status                          table of tasks, QA verdicts, shipped SHAs
+  cx status                          table of tasks, QA verdicts, tokens, shipped SHAs
   cx clean  <name> [--force] [--purge]
   cx doctor [--live]                 find codex, show config/profile; --live sends "Reply OK"
   cx profile                         effective usage profile settings

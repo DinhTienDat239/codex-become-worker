@@ -48,6 +48,7 @@ CX_SHIP_CMD="echo deployed > '$T/deployed.txt'"
 EOF
 git add -A && git commit -q -m "add codex-become-worker" && git push -q
 export CODEX_BIN="$HERE/tests/fake-codex.sh"
+export FAKE_CODEX_LOG="$T/codex-calls.log"
 CX="bash .codex-worker/bin/cx"
 
 echo "== doctor"
@@ -82,6 +83,10 @@ chk "ask left the checkout clean" test -z "$(git status --porcelain)"
 echo "== claude-low queue: fail → retry → pass → ship"
 $CX queue a="$T/brief-a.md" > "$T/queue.log" 2>&1 || { cat "$T/queue.log" .codex-worker/runs/a/queue.log 2>/dev/null; die "queue"; }
 chk "retry happened after QA FAIL" grep -q 'retry 1' .codex-worker/runs/a/queue.log
+chk "planner ran read-only on the strong model" sh -c "grep -q '^exec read-only gpt-6.2-sol' '$T/codex-calls.log'"
+chk "implementer ran on the cheap model" sh -c "grep -q '^exec workspace-write gpt-6-luna' '$T/codex-calls.log'"
+chk "retry resumed the Codex session" sh -c "grep -q '^resume workspace-write gpt-6-luna' '$T/codex-calls.log'"
+chk "token ledger has plan, implement, review rows" sh -c "grep -q plan .codex-worker/runs/a/tokens.tsv && grep -q implement-2 .codex-worker/runs/a/tokens.tsv && grep -q review .codex-worker/runs/a/tokens.tsv"
 chk "final QA PASS" grep -q '— PASS' .codex-worker/runs/a/qa.md
 chk "deploy command ran" test -f "$T/deployed.txt"
 chk "remote main has the change" sh -c "git --git-dir='$T/remote.git' show main:src/greet.sh | grep -q '1:-world'"
@@ -109,6 +114,13 @@ echo "== balanced queue: two tasks in parallel, stop for review"
 CX_USAGE_PROFILE=balanced $CX queue -j 2 d="$T/plan-b.md" e="$T/plan-b.md" > "$T/pq.log" 2>&1 || { cat "$T/pq.log"; die "parallel queue"; }
 chk "both parallel tasks PASS" sh -c "grep -q '— PASS' .codex-worker/runs/d/qa.md && grep -q '— PASS' .codex-worker/runs/e/qa.md"
 chk "queue stopped for review (nothing shipped)" sh -c "grep -q 'waiting for orchestrator review' .codex-worker/runs/queue.md && test ! -f .codex-worker/runs/d/shipped"
+CX_USAGE_PROFILE=balanced $CX sync d > "$T/sync.log" 2>&1 || { cat "$T/sync.log"; die "sync"; }
+ok "cx sync merges base into a task branch"
+
+echo "== budget: task budget stops retries"
+printf -- '---\nallowed:\n  - src/greet.sh\n---\n# budget test SMOKE_FAIL_FIRST\n' > "$T/plan-f.md"
+if CX_TASK_BUDGET=1 $CX run "$T/plan-f.md" f > "$T/f.log" 2>&1; then die "budget run should end with QA FAIL"; fi
+chk "no retry after budget exceeded" sh -c "grep -q 'budget' '$T/f.log' && test \"\$(grep -c implement .codex-worker/runs/f/tokens.tsv)\" = 1"
 
 if [ $LIVE = 1 ]; then
   echo "== live codex"

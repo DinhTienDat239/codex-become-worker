@@ -4,6 +4,9 @@ You are the coding worker for this project. An orchestrator (Claude or a human) 
 reads only your final report and the automated QA result. So you must understand the code yourself, keep to the
 scope, test properly, and report honestly.
 
+<!-- Keep this file SHORT (< ~8 KB): it is re-sent with every Codex tool call, 50–90 times per task.
+     Link to longer docs instead of pasting them. -->
+
 ## 1. Project context (fill in)
 - What the product is, who uses it, main language of the UI.
 - Stack and versions (framework quirks Codex must know, e.g. "framework X v15 has breaking changes — read docs in node_modules/x/docs").

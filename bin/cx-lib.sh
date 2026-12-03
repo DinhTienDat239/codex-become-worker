@@ -4,7 +4,7 @@
 set -euo pipefail
 
 CX_BIN_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-CX_VERSION=0.1.0
+CX_VERSION=0.2.0
 
 cx_die()  { echo "cx: $*" >&2; exit 2; }
 cx_warn() { echo "cx: warning: $*" >&2; }
@@ -85,22 +85,32 @@ CX_CONFIG=${CX_CONFIG:-$CX_HOME/config.sh}
 
 # Usage profile → defaults. Anything already set (config or env) wins.
 cx_apply_profile() {
-  local m e r w ai ship ver plan maxf t own
+  local pm pe r w ai ship ver plan maxf t
+  # Cost lessons from real runs: one implement run ≈ 50–90 shell commands and ~2M input tokens (mostly cached) because
+  # the whole context is re-sent on every tool call. So: the cheap model implements in EVERY profile; the expensive
+  # model only writes the plan (claude-low), and a file:line plan halves the exploring.
+  #             planner(model effort)              retry warn ai ship ver plan maxf  time
   case "$CX_USAGE_PROFILE" in
-    claude-low)  m=$CX_MODEL_STRONG e=high   r=3 w=1 ai=1 ship=1 ver=1 plan=0 maxf=0  t=3600 own=codex ;;
-    balanced)    m=$CX_MODEL_STRONG e=medium r=2 w=0 ai=1 ship=0 ver=1 plan=1 maxf=25 t=2700 own=shared ;;
-    claude-high) m=$CX_MODEL_FAST   e=medium r=1 w=0 ai=0 ship=0 ver=0 plan=1 maxf=8  t=1800 own=claude ;;
+    claude-low)  pm=$CX_MODEL_STRONG pe=high;   r=2 w=1 ai=1 ship=1 ver=1 plan=0 maxf=0  t=3600 ;;
+    balanced)    pm=$CX_MODEL_STRONG pe=medium; r=2 w=0 ai=1 ship=0 ver=1 plan=1 maxf=25 t=2700 ;;
+    claude-high) pm=$CX_MODEL_STRONG pe=medium; r=1 w=0 ai=0 ship=0 ver=0 plan=1 maxf=8  t=1800 ;;
     *) cx_die "unknown CX_USAGE_PROFILE '$CX_USAGE_PROFILE' (claude-low | balanced | claude-high)" ;;
   esac
-  : "${CX_MODEL:=$m}" "${CX_EFFORT:=$e}" "${CX_RETRY:=$r}" "${CX_RETRY_ON_WARN:=$w}"
+  : "${CX_MODEL:=$CX_MODEL_FAST}" "${CX_EFFORT:=medium}"
+  : "${CX_PLAN_MODEL:=$pm}" "${CX_PLAN_EFFORT:=$pe}"
+  : "${CX_REVIEW_MODEL:=$CX_MODEL_FAST}" "${CX_REVIEW_EFFORT:=low}"
+  : "${CX_RETRY:=$r}" "${CX_RETRY_ON_WARN:=$w}"
   : "${CX_AI_REVIEW:=$ai}" "${CX_AUTO_SHIP:=$ship}" "${CX_AUTO_VERIFY:=$ver}" "${CX_REQUIRE_PLAN:=$plan}"
   : "${CX_MAX_FILES:=$maxf}" "${CX_TIMEOUT:=$t}"
-  CX_PLAN_OWNER=$own
+  # Retries resume the same Codex session (keeps what it already learned) instead of re-exploring from scratch.
+  : "${CX_RESUME:=1}"
+  # Token budgets (input+output tokens as reported by codex, cached included; 0 = off).
+  : "${CX_TASK_BUDGET:=0}" "${CX_QUEUE_BUDGET:=0}"
 }
 cx_apply_profile
 
 cx_profile_summary() {
-  echo "profile=$CX_USAGE_PROFILE model=$CX_MODEL effort=$CX_EFFORT retry=$CX_RETRY retry_on_warn=$CX_RETRY_ON_WARN ai_review=$CX_AI_REVIEW auto_ship=$CX_AUTO_SHIP auto_verify=$CX_AUTO_VERIFY require_plan=$CX_REQUIRE_PLAN max_files=$CX_MAX_FILES timeout=${CX_TIMEOUT}s"
+  echo "profile=$CX_USAGE_PROFILE implement=$CX_MODEL/$CX_EFFORT plan=$CX_PLAN_MODEL/$CX_PLAN_EFFORT review=$CX_REVIEW_MODEL/$CX_REVIEW_EFFORT retry=$CX_RETRY(resume=$CX_RESUME) retry_on_warn=$CX_RETRY_ON_WARN ai_review=$CX_AI_REVIEW auto_ship=$CX_AUTO_SHIP auto_verify=$CX_AUTO_VERIFY require_plan=$CX_REQUIRE_PLAN max_files=$CX_MAX_FILES timeout=${CX_TIMEOUT}s budget=task:$CX_TASK_BUDGET,queue:$CX_QUEUE_BUDGET"
 }
 
 # ---------------------------------------------------------------------------
@@ -140,42 +150,81 @@ cx_find_codex() {
 
 # cx_codex_exec <workdir> <sandbox: read-only|workspace-write> <last-message-file> <jsonl-log> [network 0|1]
 # Prompt comes on stdin. Returns codex exit code.
+#   CX_KEEP_SESSION=1  keep the session on disk (needed to resume it later); default ephemeral
+#   CX_RESUME_ID=<id>  continue that session (`codex exec resume`) instead of starting a new one
 cx_codex_exec() {
   local dir=$1 sandbox=$2 last=$3 log=$4 net=${5:-$CX_SANDBOX_NETWORK}
   cx_find_codex
   local docs=0; [ "$CX_LOAD_AGENTS_MD" = 1 ] && docs=65536
-  local -a extra=() add=()
+  local -a extra=() roots=() head=()
   if [ "$sandbox" = workspace-write ]; then
     [ "$net" = 1 ] && extra+=(-c sandbox_workspace_write.network_access=true)
     local d
     for d in $CX_EXTRA_WRITABLE_DIRS; do
       case "$d" in /*) ;; *) d="$CX_ROOT/$d" ;; esac
-      mkdir -p "$d"; add+=(--add-dir "$(cx_win "$d")")
+      mkdir -p "$d"; roots+=("$(cx_win "$d")")
     done
   fi
   # shellcheck disable=SC2206
   local -a user=($CX_CODEX_FLAGS)
+  if [ -n "${CX_RESUME_ID:-}" ]; then
+    # `exec resume` has no -s/-C/--add-dir: sandbox via config keys, cwd via cd.
+    head=(exec resume -c "sandbox_mode=\"$sandbox\"")
+    if [ ${#roots[@]} -gt 0 ]; then
+      local toml="" r; for r in "${roots[@]}"; do toml="$toml'$r',"; done
+      head+=(-c "sandbox_workspace_write.writable_roots=[${toml%,}]")
+    fi
+  else
+    head=(exec -s "$sandbox" -C "$(cx_win "$dir")" --color never)
+    local r; for r in ${roots[@]+"${roots[@]}"}; do head+=(--add-dir "$r"); done
+  fi
+  [ "${CX_KEEP_SESSION:-0}" = 1 ] || head+=(--ephemeral)
   rm -f "$last"
   set +e
   # --ignore-user-config: skip desktop-app plugins/MCP (fewer tokens, fewer failures); ChatGPT auth still comes from ~/.codex/auth.json.
-  timeout "$CX_TIMEOUT" "$CODEX" exec \
+  ( cd "$dir" && timeout "$CX_TIMEOUT" "$CODEX" "${head[@]}" \
     --ignore-user-config --skip-git-repo-check \
     -m "$CX_MODEL" \
     -c model_reasoning_effort="$CX_EFFORT" \
     -c project_doc_max_bytes=$docs \
     -c approval_policy=never \
     -c windows.sandbox=elevated \
-    -s "$sandbox" \
     ${extra[@]+"${extra[@]}"} \
-    -C "$(cx_win "$dir")" \
-    ${add[@]+"${add[@]}"} \
     ${user[@]+"${user[@]}"} \
-    --ephemeral --color never --json \
+    --json \
     -o "$(cx_win "$last")" \
-    - > "$log" 2> "$log.err"
+    ${CX_RESUME_ID:+"$CX_RESUME_ID"} \
+    - ) > "$log" 2> "$log.err"
   local code=$?
   set -e
   return $code
+}
+cx_thread_id() { grep -o '"thread_id":"[^"]*"' "$1" 2>/dev/null | head -1 | cut -d'"' -f4 || true; }
+
+# Ledger: one TSV line per Codex call in runs/<name>/tokens.tsv
+#   time  phase  model  input  cached  output  turns  commands
+cx_ledger() {  # cx_ledger <run-dir> <phase> <jsonl-log>
+  local f="$1/tokens.tsv"
+  [ -f "$f" ] || printf 'time\tphase\tmodel\tinput\tcached\toutput\tturns\tcommands\n' > "$f"
+  awk -v t="$(date '+%Y-%m-%dT%H:%M:%S')" -v p="$2" -v m="$CX_MODEL" '
+    /"turn.completed"/ {
+      n++
+      if (match($0, /"input_tokens":[0-9]+/))        i += substr($0, RSTART+15, RLENGTH-15)
+      if (match($0, /"cached_input_tokens":[0-9]+/)) c += substr($0, RSTART+22, RLENGTH-22)
+      if (match($0, /"output_tokens":[0-9]+/))       o += substr($0, RSTART+16, RLENGTH-16)
+    }
+    /"item.completed"/ && /"command_execution"/ { k++ }
+    END { printf "%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\n", t, p, m, i, c, o, n, k }' "$3" >> "$f"
+}
+cx_task_tokens() {  # total input+output of a task (all phases)
+  awk -F'\t' 'NR>1 { s += $4 + $6 } END { print s+0 }' "$CX_RUNS/$1/tokens.tsv" 2>/dev/null || echo 0
+}
+cx_task_tokens_line() {
+  awk -F'\t' 'NR>1 { i+=$4; c+=$5; o+=$6; k+=$8; n++ } END { printf "task tokens: in %d (cached %d) | out %d | %d codex call(s), %d shell commands\n", i, c, o, n, k }' "$CX_RUNS/$1/tokens.tsv" 2>/dev/null || true
+}
+cx_over_budget() {  # cx_over_budget <name> → 0 if the task budget is exceeded
+  [ "$CX_TASK_BUDGET" -gt 0 ] 2>/dev/null || return 1
+  [ "$(cx_task_tokens "$1")" -gt "$CX_TASK_BUDGET" ]
 }
 
 # Token usage summary from a codex --json log (no node/python needed).
@@ -300,8 +349,18 @@ cx_rules() {  # cx_rules <mode: implement|fix|ask|verify>
   echo "## Run settings (set by the orchestrator script)"
   echo "- Language for the final report: $CX_LANG."
   echo "- You run non-interactively. Never stop to ask: pick the safest option, note it in the report, continue."
-  echo "- Do NOT run git add/commit/push/merge/checkout/reset or change git config. The script commits your changes after you finish."
+  echo "- Git is READ-ONLY for you (the sandbox can't write the repository's git dir). Never run git add/commit/merge/rebase/stash/checkout/reset/push or change git config, and don't look for workarounds — the script commits after you finish and does any merge. If you need newer base code, say so in the report."
+  echo "- Token economy (every shell command re-sends the whole conversation, so command count drives cost):"
+  echo "  - Trust file:line facts in the plan; explore only what the plan doesn't tell you. Prefer one \`rg -n 'a|b|c' path\` over many reads; \`rg -l\` to list files; read ranges (\`sed -n '120,180p'\`), never whole large files."
+  echo "  - Cap output of every command: \`| tail -40\` / \`| head -60\`."
+  echo "  - Run only TARGETED tests for the files you changed (and typecheck once near the end). Never run the full test suite — automated QA runs it after you."
+  echo "  - Batch edits per file; don't re-read a file you just wrote."
   case "$1" in
+    plan)
+      echo "- Mode: PLAN ONLY (read-only). Investigate just enough, then output ONLY the plan markdown, starting with this front matter:"
+      echo '  ```'; echo '  ---'; echo '  allowed:        # every file the implementer may touch (exact paths preferred, globs ok)'; echo '    - path/to/file'; echo '  tests:          # targeted test files for the change'; echo '    - path/to/test'; echo '  ---'; echo '  # <one-line title>'; echo '  ```'
+      echo "  Then: Goal · Facts (cause with file:line) · numbered Steps (what to change where, file:line) · Targeted test commands · Don'ts · Acceptance criteria · Open questions. A cheaper model implements it: be concrete so it doesn't have to explore."
+      ;;
     implement)
       echo "- Mode: IMPLEMENT A PLAN written by the orchestrator. Do exactly the plan. Only touch files matching \`allowed:\`. If the plan is wrong or needs files outside scope, stop and explain in the report — do not widen scope."
       [ "$CX_MAX_FILES" -gt 0 ] 2>/dev/null && echo "- Keep the change small: at most $CX_MAX_FILES files."
@@ -321,6 +380,7 @@ cx_rules() {  # cx_rules <mode: implement|fix|ask|verify>
       echo "- Check each acceptance criterion, mark PASS/FAIL with evidence (URL, screenshot path, command output). Never mark PASS for something you did not check."
       ;;
   esac
+  [ "$1" = plan ] && return 0
   cat <<'EOF'
 
 ## Final report format (your last message)

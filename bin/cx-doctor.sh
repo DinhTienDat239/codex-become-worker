@@ -17,6 +17,8 @@ echo
 command -v git >/dev/null && ok "git $(git --version | awk '{print $3}')" || bad "git missing"
 if [ "$(type -t timeout)" = function ]; then command -v gtimeout >/dev/null && ok "gtimeout" || { command -v perl >/dev/null && ok "perl timeout shim (no native timeout)" || bad "no timeout, gtimeout or perl"; }; else ok "timeout"; fi
 git -C "$CX_ROOT" rev-parse --verify -q "$CX_BASE_BRANCH" >/dev/null && ok "base branch $CX_BASE_BRANCH" || bad "base branch '$CX_BASE_BRANCH' not found (CX_BASE_BRANCH)"
+if [ -f "$CX_RULES_FILE" ] && [ "$(wc -c < "$CX_RULES_FILE")" -gt 8000 ]; then echo "  warn  RULES.md is $(wc -c < "$CX_RULES_FILE" | tr -d " ") bytes — it is re-sent with every Codex tool call; keep it under ~8 KB"; fi
+[ "$CX_LOAD_AGENTS_MD" = 1 ] && [ -f "$CX_ROOT/AGENTS.md" ] && echo "  warn  CX_LOAD_AGENTS_MD=1 adds AGENTS.md ($(wc -c < "$CX_ROOT/AGENTS.md" | tr -d " ") bytes) to every call — costly"
 for v in CX_QA_TYPECHECK CX_QA_LINT CX_QA_TEST CX_SHIP_CMD CX_VERIFY_URL; do
   eval "val=\${$v}"; [ -n "$val" ] && ok "$v=$val" || echo "  --    $v not set"
 done

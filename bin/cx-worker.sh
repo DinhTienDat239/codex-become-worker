@@ -35,13 +35,28 @@ cx_worktree "$NAME" "$BASE"
 cd "$CX_ROOT"
 
 run_codex() {  # run_codex <attempt> <extra prompt text>
-  local attempt=$1 extra=$2 log="$RUN/codex.$1.jsonl"
-  cx_info "Codex $CX_MODEL ($CX_EFFORT, profile $CX_USAGE_PROFILE) attempt $attempt in $WT (branch $BRANCH)"
+  local attempt=$1 extra=$2 log="$RUN/codex.$1.jsonl" sid="" code
+  [ "$CX_RESUME" = 1 ] && [ -n "$extra" ] && sid=$(cat "$RUN/session" 2>/dev/null || true)
   set +e
-  { cx_rules "$MODE"; echo; echo "## Plan ($RUN/plan.md)"; echo; cat "$RUN/plan.md"; if [ -n "$extra" ]; then printf '\n## Follow-up for this attempt\n%s\n' "$extra"; fi; } \
-    | cx_codex_exec "$WT" workspace-write "$RUN/report.md" "$log"
-  local code=$?
+  if [ -n "$sid" ]; then
+    # Same Codex session: it already knows the code it explored — send only the follow-up.
+    cx_info "Codex $CX_MODEL ($CX_EFFORT) attempt $attempt — resuming session $sid"
+    printf '## Follow-up (attempt %s)\n%s\n\nKeep the token-economy rules: targeted tests only, capped output. End with the final report format.\n' "$attempt" "$extra" \
+      | CX_KEEP_SESSION=1 CX_RESUME_ID=$sid cx_codex_exec "$WT" workspace-write "$RUN/report.md" "$log"
+    code=$?
+    if [ $code -ne 0 ] && [ ! -s "$RUN/report.md" ]; then
+      cx_warn "resume failed (exit $code) — starting a fresh session"; sid=""
+    fi
+  fi
+  if [ -z "$sid" ]; then
+    cx_info "Codex $CX_MODEL ($CX_EFFORT, profile $CX_USAGE_PROFILE) attempt $attempt in $WT (branch $BRANCH)"
+    { cx_rules "$MODE"; echo; echo "## Plan ($RUN/plan.md)"; echo; cat "$RUN/plan.md"; if [ -n "$extra" ]; then printf '\n## Follow-up for this attempt\n%s\n' "$extra"; fi; } \
+      | CX_KEEP_SESSION=$CX_RESUME cx_codex_exec "$WT" workspace-write "$RUN/report.md" "$log"
+    code=$?
+    sid=$(cx_thread_id "$log"); [ -n "$sid" ] && echo "$sid" > "$RUN/session"
+  fi
   set -e
+  cx_ledger "$RUN" "implement-$attempt" "$log"
   cx_info "codex exit $code · $(cx_tokens "$log")"
   [ -s "$log.err" ] && grep -viE 'rmcp|unrecognized configuration|is ignored' "$log.err" | tail -5 >&2 || true
   # Commit on the worker's behalf (title = first "# " heading of the plan).
@@ -68,26 +83,29 @@ run_qa() {
   return $rc
 }
 
-ATTEMPT=1
+PREV=$(grep -c '	implement-' "$RUN/tokens.tsv" 2>/dev/null || true)
+ATTEMPT=$(( ${PREV:-0} + 1 ))   # follow-ups on the same task keep counting
+TRIES=0
 CODE=0
-run_codex 1 "${CX_FOLLOWUP:-}" || CODE=$?
+run_codex "$ATTEMPT" "${CX_FOLLOWUP:-}" || CODE=$?
 QA=0; run_qa || QA=$?
 V=$(cx_verdict "$NAME")
-while [ "$V" = FAIL ] && [ "$ATTEMPT" -le "$CX_RETRY" ]; do
-  ATTEMPT=$((ATTEMPT + 1))
-  cx_info "QA FAIL → Codex retry $((ATTEMPT - 1))/$CX_RETRY"
+while [ "$V" = FAIL ] && [ "$TRIES" -lt "$CX_RETRY" ]; do
+  if cx_over_budget "$NAME"; then cx_warn "task budget CX_TASK_BUDGET=$CX_TASK_BUDGET exceeded ($(cx_task_tokens "$NAME")) — no more retries"; break; fi
+  ATTEMPT=$((ATTEMPT + 1)); TRIES=$((TRIES + 1))
+  cx_info "QA FAIL → Codex retry $TRIES/$CX_RETRY"
   run_codex "$ATTEMPT" "Automated QA FAILED. Fix every blocking item below at the root cause (never loosen/skip tests or silence linters), re-run the checks, update your report.
 
-$(cat "$RUN/qa.md")" || CODE=$?
+$(head -c 12000 "$RUN/qa.md")" || CODE=$?
   QA=0; run_qa || QA=$?
   V=$(cx_verdict "$NAME")
 done
-if [ "$V" = WARN ] && [ "$CX_RETRY_ON_WARN" = 1 ]; then
+if [ "$V" = WARN ] && [ "$CX_RETRY_ON_WARN" = 1 ] && ! cx_over_budget "$NAME"; then
   ATTEMPT=$((ATTEMPT + 1))
   cx_info "QA WARN → Codex reviews each warning"
   run_codex "$ATTEMPT" "Automated QA returned WARN. Go through every warning and AI-review remark: fix real problems; for false alarms explain why under 'Open questions / risks'.
 
-$(cat "$RUN/qa.md")" || CODE=$?
+$(head -c 12000 "$RUN/qa.md")" || CODE=$?
   QA=0; run_qa || QA=$?
   V=$(cx_verdict "$NAME")
 fi
@@ -97,6 +115,7 @@ echo "=== $NAME: QA ${V:-not run} · branch $BRANCH ==="
 git -C "$WT" log --oneline "$(cat "$RUN/base")..HEAD" || true
 echo "report: $RUN/report.md"
 echo "qa:     $RUN/qa.md"
+cx_task_tokens_line "$NAME"
 echo "--- REPORT ---"
 cat "$RUN/report.md" 2>/dev/null || echo "(empty — see $RUN/codex.$ATTEMPT.jsonl.err)"
 [ "$QA" -ne 0 ] && exit 1

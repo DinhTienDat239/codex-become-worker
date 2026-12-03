@@ -9,12 +9,21 @@
 #   balanced     Claude writes the plan; Codex implements + retries; Claude reviews the diff, then ships.
 #   claude-high  Claude plans, reviews and verifies; Codex only implements small, tightly scoped plans.
 : "${CX_USAGE_PROFILE:=__PROFILE__}"
-# Model names (change here when OpenAI renames models). Profiles pick STRONG or FAST.
+# Model names (change here when OpenAI renames models).
+# FAST implements, fixes and reviews in every profile; STRONG only writes plans (cx plan / claude-low cx fix).
 : "${CX_MODEL_STRONG:=gpt-6.2-sol}"
 : "${CX_MODEL_FAST:=gpt-6-luna}"
+# Token budgets: input+output tokens as codex reports them (cached included). 0 = off.
+# Real runs: one implement run ≈ 1–2M input (≈95% cached) + 10–20k output.
+: "${CX_TASK_BUDGET:=0}"           # stop retrying a task beyond this, e.g. 4000000
+: "${CX_QUEUE_BUDGET:=0}"          # stop cx queue beyond this, e.g. 15000000
 # Optional hard overrides of the profile (leave commented to follow the profile):
-# : "${CX_MODEL:=gpt-6.2-sol}"     # model for every run
+# : "${CX_MODEL:=gpt-6-luna}"      # implementer model
 # : "${CX_EFFORT:=medium}"         # low | medium | high
+# : "${CX_PLAN_MODEL:=gpt-6.2-sol}" "${CX_PLAN_EFFORT:=high}"
+# : "${CX_REVIEW_MODEL:=gpt-6-luna}" "${CX_REVIEW_EFFORT:=low}"
+# : "${CX_RESUME:=1}"              # retries resume the same Codex session instead of re-exploring
+# : "${CX_PLAN_FIRST:=1}"          # claude-low: plan with STRONG, then implement with FAST
 # : "${CX_RETRY:=2}"               # automatic Codex retries when QA FAILs
 # : "${CX_AI_REVIEW:=1}"           # second-opinion Codex review of each diff inside QA
 # : "${CX_AUTO_SHIP:=0}"           # cx queue ships without orchestrator review

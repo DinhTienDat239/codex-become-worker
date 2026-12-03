@@ -129,7 +129,7 @@ if [ "$CX_AI_REVIEW" = 1 ] && [ -n "$COMMITS" ]; then
     echo "No style comments. One line per defect: [CRITICAL|MAJOR|MINOR] file:line — problem — fix."
     echo "If there are none, reply exactly: NO ISSUES FOUND"
     echo; echo "=== PLAN ==="; head -c 12000 "$PLAN"
-  } | ( CX_EFFORT=${CX_REVIEW_EFFORT:-medium} CX_MODEL=${CX_REVIEW_MODEL:-$CX_MODEL} cx_codex_exec "$WT" read-only "$RUN/review.md" "$REVIEW_LOG" 0 ) || true
+  } | ( CX_EFFORT=$CX_REVIEW_EFFORT CX_MODEL=$CX_REVIEW_MODEL; cx_codex_exec "$WT" read-only "$RUN/review.md" "$REVIEW_LOG" 0; rc=$?; cx_ledger "$RUN" review "$REVIEW_LOG"; exit $rc ) || true
   AI=$(cat "$RUN/review.md" 2>/dev/null || true)
   if [ -z "$AI" ]; then warn "AI review did not run (see $REVIEW_LOG.err) — orchestrator must review the diff itself"
   elif grep -q '\[CRITICAL\]' <<< "$AI"; then warn "AI review reports CRITICAL issues — check each before shipping"
