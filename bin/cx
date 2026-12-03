@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# codex-become-worker — entry point.  Run `cx help`.
+set -euo pipefail
+D=$(cd "$(dirname "$0")" && pwd)
+cmd=${1:-help}; [ $# -gt 0 ] && shift
+case "$cmd" in
+  run)     exec bash "$D/cx-worker.sh" "$@" ;;
+  task)    exec bash "$D/cx-task.sh" "$@" ;;
+  ask|fix|verify) exec bash "$D/cx-task.sh" "$cmd" "$@" ;;
+  qa)      exec bash "$D/cx-qa.sh" "$@" ;;
+  ship)    exec bash "$D/cx-ship.sh" "$@" ;;
+  queue)   exec bash "$D/cx-queue.sh" "$@" ;;
+  status)  exec bash "$D/cx-status.sh" "$@" ;;
+  clean)   exec bash "$D/cx-clean.sh" "$@" ;;
+  doctor)  exec bash "$D/cx-doctor.sh" "$@" ;;
+  profile) . "$D/cx-lib.sh"; cx_profile_summary ;;
+  version) . "$D/cx-lib.sh"; echo "codex-become-worker $CX_VERSION" ;;
+  help|-h|--help) cat <<'EOF'
+cx — Claude (or you) orchestrates, Codex CLI does the work on your ChatGPT plan.
+
+  cx ask    <brief|-> <name>         read-only question/investigation      → runs/<name>/answer.md
+  cx fix    <brief|-> <name>         Codex plans+implements in a worktree  → runs/<name>/report.md, qa.md
+  cx run    <plan.md> <name> [base]  Codex implements YOUR plan (allowed: scope)
+  cx verify <brief|-> <name>         Codex checks the deployed build       → runs/<name>/verify/report.md
+  cx qa     <name>                   re-run QA on a task branch
+  cx ship   <name> [--dry-run]       merge into base branch, push, deploy, health check, (verify), clean
+  cx queue  [-j N] [--dry-run] a=brief.md b=plan.md c=ship
+  cx status                          table of tasks, QA verdicts, shipped SHAs
+  cx clean  <name> [--force] [--purge]
+  cx doctor [--live]                 find codex, show config/profile; --live sends "Reply OK"
+  cx profile                         effective usage profile settings
+
+Config: .codex-worker/config.sh · Rules for Codex: .codex-worker/RULES.md
+Profile: CX_USAGE_PROFILE=claude-low | balanced | claude-high
+EOF
+  ;;
+  *) echo "cx: unknown command '$cmd' (cx help)" >&2; exit 2 ;;
+esac

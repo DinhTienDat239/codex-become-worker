@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Environment check.  cx doctor [--live]
+#   --live  one real Codex call ("Reply OK") — costs a few thousand tokens of ChatGPT quota.
+. "$(dirname "$0")/cx-lib.sh"
+LIVE=0; [ "${1:-}" = --live ] && LIVE=1
+ok()  { echo "  ok    $*"; }
+bad() { echo "  FAIL  $*"; BAD=1; }
+BAD=0
+echo "codex-become-worker $CX_VERSION"
+echo "project:  $CX_ROOT"
+echo "config:   $CX_CONFIG $([ -f "$CX_CONFIG" ] && echo '(found)' || echo '(missing — using defaults)')"
+echo "rules:    $CX_RULES_FILE $([ -f "$CX_RULES_FILE" ] && echo '(found)' || echo '(missing — built-in template)')"
+echo "$(cx_profile_summary)"
+echo
+( cx_find_codex; echo "$CODEX" ) > /dev/null 2>&1 && { cx_find_codex; ok "codex: $CODEX ($("$CODEX" --version 2>/dev/null | head -1))"; } || bad "codex not found (set CODEX_BIN)"
+[ -f "${CODEX_HOME:-$HOME/.codex}/auth.json" ] && ok "codex auth file present (${CODEX_HOME:-~/.codex}/auth.json)" || bad "no codex login — run: codex login  (choose 'Sign in with ChatGPT')"
+command -v git >/dev/null && ok "git $(git --version | awk '{print $3}')" || bad "git missing"
+if [ "$(type -t timeout)" = function ]; then command -v gtimeout >/dev/null && ok "gtimeout" || { command -v perl >/dev/null && ok "perl timeout shim (no native timeout)" || bad "no timeout, gtimeout or perl"; }; else ok "timeout"; fi
+git -C "$CX_ROOT" rev-parse --verify -q "$CX_BASE_BRANCH" >/dev/null && ok "base branch $CX_BASE_BRANCH" || bad "base branch '$CX_BASE_BRANCH' not found (CX_BASE_BRANCH)"
+for v in CX_QA_TYPECHECK CX_QA_LINT CX_QA_TEST CX_SHIP_CMD CX_VERIFY_URL; do
+  eval "val=\${$v}"; [ -n "$val" ] && ok "$v=$val" || echo "  --    $v not set"
+done
+if [ $LIVE = 1 ] && [ $BAD = 0 ]; then
+  T=$(mktemp -d)
+  echo "Reply with exactly: OK" | CX_TIMEOUT=300 CX_EFFORT=low cx_codex_exec "$T" read-only "$T/last.md" "$T/log.jsonl" 0 || true
+  if grep -q OK "$T/last.md" 2>/dev/null; then ok "live call: $(cat "$T/last.md") · $(cx_tokens "$T/log.jsonl")"
+  else bad "live call failed: $(tail -3 "$T/log.jsonl.err" 2>/dev/null)"; fi
+  rm -rf "$T"
+fi
+exit $BAD
