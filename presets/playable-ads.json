@@ -1,0 +1,6 @@
+{
+  "qa": [
+    { "name": "single-file-html", "check": "playable", "path": "index.html" },
+    { "name": "bundle-bytes", "check": "bytes", "path": "index.html", "maxBytes": 2000000 }
+  ]
+}

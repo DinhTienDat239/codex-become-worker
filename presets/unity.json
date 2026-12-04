@@ -1,0 +1,7 @@
+{
+  "limits": { "parallel": 1, "jobMiB": 4096, "ramMiB": 4096, "timeoutSeconds": 3600 },
+  "qa": [
+    { "name": "editmode", "check": "unity-tests", "missing": "skip" },
+    { "name": "build", "check": "unity-build", "missing": "skip", "method": "BuildScript.Build" }
+  ]
+}

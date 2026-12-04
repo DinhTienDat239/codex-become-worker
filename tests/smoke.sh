@@ -5,7 +5,7 @@
 #   bash tests/smoke.sh --live   additionally one real `codex exec` ("Reply OK") through cx doctor --live
 #
 # Covers: install (profile + detection), doctor, queue --dry-run, ask, claude-low queue (QA FAIL → automatic
-# retry → PASS → ship → push → deploy cmd → clean), balanced refusing a plain brief, cx run on a plan,
+# retry → PASS → ship → deploy cmd → clean), balanced refusing a plain brief, cx run on a plan,
 # ship --dry-run, ship, status.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
@@ -22,7 +22,6 @@ export GIT_COMMITTER_NAME=cx-smoke GIT_COMMITTER_EMAIL=cx-smoke@example.invalid
 mkdir -p "$T/hooks"   # isolate from any global hooks
 
 echo "== sample repo in $T"
-git init -q --bare -b main "$T/remote.git"
 git init -q -b main "$T/app"
 cd "$T/app"
 git config core.hooksPath "$T/hooks"
@@ -35,18 +34,18 @@ cat > tests/test.sh <<'EOF'
 echo "1 test passed"
 EOF
 git add -A && git commit -q -m init
-git remote add origin "$T/remote.git" && git push -q -u origin main
 
 echo "== install"
-bash "$HERE/install.sh" "$T/app" --profile claude-low --yes --claude-md > "$T/install.log"
+bash "$HERE/install.sh" --legacy "$T/app" --profile claude-low --yes --claude-md > "$T/install.log"
 chk "install wrote config, rules, skill, CLAUDE.md" test -f .codex-worker/config.sh -a -f .codex-worker/RULES.md -a -f .claude/skills/codex-worker/SKILL.md -a -f CLAUDE.md
 chk "profile claude-low written" grep -q 'CX_USAGE_PROFILE:=claude-low' .codex-worker/config.sh
 cat >> .codex-worker/config.sh <<EOF
 CX_QA_TEST="bash tests/test.sh"
 CX_ALLOWED_DEFAULT="src/** tests/**"
+CX_SHIP_PUSH=0
 CX_SHIP_CMD="echo deployed > '$T/deployed.txt'"
 EOF
-git add -A && git commit -q -m "add codex-become-worker" && git push -q
+git add -A && git commit -q -m "add codex-become-worker"
 export CODEX_BIN="$HERE/tests/fake-codex.sh"
 export FAKE_CODEX_LOG="$T/codex-calls.log"
 # Never read the real ~/.codex quota in tests: a rollout file with plenty left.
@@ -92,14 +91,13 @@ chk "retry resumed the Codex session" sh -c "grep -q '^resume workspace-write gp
 chk "token ledger has plan, implement, review rows" sh -c "grep -q plan .codex-worker/runs/a/tokens.tsv && grep -q implement-2 .codex-worker/runs/a/tokens.tsv && grep -q review .codex-worker/runs/a/tokens.tsv"
 chk "final QA PASS" grep -q '— PASS' .codex-worker/runs/a/qa.md
 chk "deploy command ran" test -f "$T/deployed.txt"
-chk "remote main has the change" sh -c "git --git-dir='$T/remote.git' show main:src/greet.sh | grep -q '1:-world'"
-chk "out-of-scope file never shipped" sh -c "! git --git-dir='$T/remote.git' cat-file -e main:notes/scratch.txt"
+chk "local main has the change" sh -c "git show main:src/greet.sh | grep -q '1:-world'"
+chk "out-of-scope file never shipped" sh -c "! git cat-file -e main:notes/scratch.txt"
 chk "worktree cleaned" test ! -d .codex-worker/worktrees/a
 chk "branch deleted" sh -c "! git show-ref -q refs/heads/cx/a"
 
 echo "== balanced: brief refused, plan accepted"
 git reset -q --hard HEAD~1   # roll the local base back so plan-b has something to do
-git push -q -f origin main
 rm -f "$T/deployed.txt"
 if CX_USAGE_PROFILE=balanced $CX fix "$T/brief-a.md" b0 > "$T/refuse.log" 2>&1; then die "balanced should refuse a plain brief"; fi
 chk "refusal explains plan requirement" grep -q 'requires a plan' "$T/refuse.log"

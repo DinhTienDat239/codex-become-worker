@@ -94,7 +94,7 @@ else
   DIR="$RUN/verify"; mkdir -p "$DIR"; SANDBOX=workspace-write; NET=1; OUT="$DIR/report.md"
 fi
 LOG="$RUN/codex.$MODE.jsonl"
-cx_info "Codex $CX_MODEL ($CX_EFFORT) mode $MODE…"
+cx_info "Codex $CX_MODEL ($CX_EFFORT) mode ${MODE}…"
 CODE=0
 {
   cx_rules "$MODE"

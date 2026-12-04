@@ -1,0 +1,5 @@
+{
+  "qa": [
+    { "name": "html", "check": "html", "path": "index.html" }
+  ]
+}

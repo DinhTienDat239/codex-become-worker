@@ -1,0 +1,17 @@
+{
+  "prepare": [
+    {
+      "name": "dependencies",
+      "marker": "node_modules/.boss-installed",
+      "command": "if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then npm ci; elif [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; elif [ -f yarn.lock ]; then yarn install; else npm install --no-package-lock; fi && mkdir -p node_modules && touch node_modules/.boss-installed",
+      "inputs": [
+        "package.json",
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "pnpm-lock.yaml",
+        "yarn.lock"
+      ]
+    }
+  ],
+  "qa": []
+}

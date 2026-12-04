@@ -1,0 +1,21 @@
+{
+  "prepare": [
+    {
+      "name": "dependencies",
+      "marker": ".venv/pyvenv.cfg",
+      "markerChecks": [".venv/bin/python"],
+      "command": "python3 -m venv .venv && if [ -f requirements.txt ]; then .venv/bin/python -m pip install -r requirements.txt; elif [ -f pyproject.toml ] || [ -f setup.py ]; then .venv/bin/python -m pip install -e .; fi",
+      "inputs": [
+        "pyproject.toml",
+        "requirements.txt",
+        "setup.py"
+      ]
+    }
+  ],
+  "qa": [
+    {
+      "name": "syntax",
+      "command": ".venv/bin/python -c 'import ast, pathlib; [ast.parse(p.read_bytes(), filename=str(p)) for p in pathlib.Path(\".\").rglob(\"*.py\") if not any(x.startswith(\".\") for x in p.parts)]'"
+    }
+  ]
+}
